@@ -25,13 +25,37 @@ class Visualens :
         self.image = None
         self.image = Image(image_path, main_window=main_window, workspace=self)
 
-    def import_image(self, image_path=None, main_window=None, plot_image=True, wcs=(0, 0)) :
+    def open_image(self, image_path=None, main_window=None, plot_image=True, wcs=(0, 0)) :
         if main_window is None and self.image is not None :
             main_window = getattr(self.image, 'QMainWindow', None)
         self.image = Image(image_path, main_window=main_window, plot_image=plot_image, wcs=wcs, workspace=self)
         self._attach_side_panel()
         self.signals.image_changed.emit()
         return self.image
+
+    def open_catalog(self, cat, color=None, ellipticity_units='pixel') :
+        if self.image is None :
+            new_cat = Catalog(cat, color=color, ellipticity_units=ellipticity_units, workspace=self, verbose=True)
+            self.image = new_cat.Image   # adopt the auto-created empty Image
+        else :
+            new_cat = Catalog(cat, Image=self.image, color=color, ellipticity_units=ellipticity_units, workspace=self, verbose=True)
+        self.catalog = new_cat
+        self.catalogs.append(new_cat)
+        self._attach_side_panel()
+        self.signals.catalogs_changed.emit()
+        return new_cat
+
+    def open_lens_model(self, model_dir, compute_predictions=True, verbose=True, use_best=False) :
+        self.lens_model = LensModel(model_dir, self.image, workspace=self, compute_predictions=compute_predictions, verbose=verbose, use_best=use_best)
+        self.image = self.lens_model.Image   # adopt the auto-created empty Image if there wasn't one
+        self._attach_side_panel()
+        self.lens_model.clear()
+        self.lens_model.plot()
+        main_window = getattr(self.image, 'QMainWindow', None)
+        if main_window is not None :
+            main_window.setWindowTitle(self.image._window_title())
+        self.signals.lens_model_changed.emit()
+        return self.lens_model
 
     def main_window_is_open(self) :
         """Return whether the main image viewer window is currently open."""
@@ -205,31 +229,6 @@ class Visualens :
 
         return [img.ImageView]
 
-    def import_catalog(self, cat, color=None, units='pixel') :
-        if self.image is None :
-            new_cat = Catalog(cat, color=color, units=units, workspace=self)
-            self.image = new_cat.image   # adopt the auto-created empty Image
-        else :
-            new_cat = self.image.make_catalog(cat, color=color, units=units)
-            new_cat.workspace = self
-        self.catalog = new_cat
-        self.catalogs.append(new_cat)
-        self._attach_side_panel()
-        self.signals.catalogs_changed.emit()
-        return new_cat
-
-    def import_lens_model(self, model_dir, compute_predictions=True, verbose=True, use_best=False) :
-        self.lens_model = LensModel(model_dir, self.image, workspace=self, compute_predictions=compute_predictions, verbose=verbose, use_best=use_best)
-        self.image = self.lens_model.image   # adopt the auto-created empty Image if there wasn't one
-        self._attach_side_panel()
-        self.lens_model.clear()
-        self.lens_model.plot()
-        main_window = getattr(self.image, 'QMainWindow', None)
-        if main_window is not None :
-            main_window.setWindowTitle(self.image._window_title())
-        self.signals.lens_model_changed.emit()
-        return self.lens_model
-
     def open_image_dialog(self) :
         path_str, _ = QFileDialog.getOpenFileName(
             self._dialog_parent(),
@@ -241,7 +240,7 @@ class Visualens :
             return
         try :
             main_window = getattr(self.image, 'QMainWindow', None) if self.image is not None else None
-            self.import_image(path_str, main_window=main_window)
+            self.open_image(path_str, main_window=main_window)
         except Exception as exc :
             QMessageBox.critical(self._dialog_parent(), 'Failed to load FITS', str(exc))
 
@@ -255,7 +254,7 @@ class Visualens :
         if not path_str :
             return
         try :
-            self.import_catalog(path_str)
+            self.open_catalog(path_str)
             if self.catalog is not None :
                 self.catalog.plot()
         except Exception as exc :
@@ -269,7 +268,7 @@ class Visualens :
         if not dir_path :
             return
         try :
-            self.import_lens_model(dir_path)
+            self.open_lens_model(dir_path)
         except Exception as exc :
             QMessageBox.critical(self._dialog_parent(), 'Failed to import model', str(exc))
 

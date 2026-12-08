@@ -11,19 +11,17 @@ from astropy.table import Table
 import pandas as pd
 
 ###############################################################################
-#from .source_extraction.match_cat import run_match
 from .utils.utils_astro.cat_manip import match_cat2
 from .utils.utils_plots.plot_utils_general import *
 from .utils.utils_Qt.selectable_classes import SelectableEllipse, SelectableScatter, SelectSources, ellipse_maker_ROI
 from .utils.utils_Qt.utils_general import make_handles, InRectangle, make_full_color
-from .utils.utils_general.utils_general import make_colnames_dict, has_world_coordinates
+from .utils.utils_general.utils_general import make_colnames_mapping_dict, has_world_coordinates
 from .utils.utils_general.read_any_cat import read_any_cat
 from .utils.utils_LaTeX.catalog_to_latex import catalog_to_latex
 
 ##############################################################################
 # Default color format is color = [R, G, B, contour opacity, fill opacity] #
 ##############################################################################
-
 
 
 
@@ -41,7 +39,7 @@ def open_cat(cat_path) :
             first_line, second_line = raw_cat.readlines()[0:2]
             start_line = 1 if second_line.startswith('--') else 0
         if len(first_line.split()) > len(first_line.split(',')) :
-            cat_df = pd.read_csv(cat_path, sep='\s+', skip_blank_lines=True, comment='#')[start_line:].apply(pd.to_numeric, errors='coerce')
+            cat_df = pd.read_csv(cat_path, sep=r"\s+", skip_blank_lines=True, comment='#')[start_line:].apply(pd.to_numeric, errors='coerce')
         else :
             cat_df = pd.read_csv(cat_path, skip_blank_lines=True, comment='#')[start_line:].apply(pd.to_numeric, errors='coerce')
         cat = Table.from_pandas(cat_df)
@@ -52,107 +50,95 @@ def open_cat(cat_path) :
                 raise ValueError("Catalog does not have world coordinates")
     return cat, header
 
-    
-def make_uniform_names_cat(cat, self) : #TO DO: add semimajor_axis and semiminor_axis as standard names for ellipticity parameters
-    uniform_names_cat = cat.copy()
-    colnames_dict = make_colnames_dict(cat, use_default_names=self.use_default_names)
-    
-    self._vprint('Column names to be used:')
-    self._vprint(colnames_dict)
-    
-    for colname in colnames_dict.keys() :
-        if colnames_dict[colname] is not None :
-            
-            if colname in uniform_names_cat.colnames :
-                uniform_names_cat[colname] = uniform_names_cat[colnames_dict[colname]]
-            elif colname in ['ra', 'dec'] :
-                uniform_names_cat.rename_column(colnames_dict[colname], colname)
-            else :
-                uniform_names_cat.add_column( uniform_names_cat[colnames_dict[colname]], name=colname )
-                
-            
-    if self.image is None :
-        from .image import Image   # local import to avoid a circular import with image.py
-        ra_mean = float(np.mean(uniform_names_cat['ra']))
-        dec_mean = float(np.mean(uniform_names_cat['dec']))
-        self.image = Image(wcs=(ra_mean, dec_mean), workspace=self.workspace)
-    
-    if colnames_dict['a'] != 'A_IMAGE' and colnames_dict['b'] != 'B_IMAGE' :
-        if self.units is None :
-            self.units = input("ellipticity parameters " + str(colnames_dict['a']) \
-                               + " and " + str(colnames_dict['b']) + " in pixels? [y][arcsec][deg]")
-        if self.units == 'deg' :
-            uniform_names_cat.replace_column( 'a', uniform_names_cat['a']/(self.image.pix_deg_scale) )
-            uniform_names_cat.replace_column( 'b', uniform_names_cat['b']/(self.image.pix_deg_scale) )
-        if self.units == 'arcsec' :
-            uniform_names_cat.replace_column( 'a', uniform_names_cat['a']/(self.image.pix_deg_scale*3600) )
-            uniform_names_cat.replace_column( 'b', uniform_names_cat['b']/(self.image.pix_deg_scale*3600) )
-    
-    #if colnames_dict['x']==None :
-    x, y = self.image.world_to_image(uniform_names_cat['ra'], uniform_names_cat['dec'], unit='deg')
-    uniform_names_cat['x'] = x
-    uniform_names_cat['y'] = y
-    
-    yesno = 'y'
-    if colnames_dict['a'] is not None and not self.use_default_names :
-        yesno = input("'a', 'b' and 'theta' columns found in catalog. Use them as ellipticity parameters (if not, sources will be shown as circles)? [y] or [n]")
-    if colnames_dict['a'] is None or yesno != 'y' :
-        size = np.min([self.image.image_data.shape[0], self.image.image_data.shape[1]]) / 1000
-        uniform_names_cat['a'] = np.full(len(uniform_names_cat), size)
-        uniform_names_cat['b'] = np.full(len(uniform_names_cat), size)
-        uniform_names_cat['theta'] = np.full(len(uniform_names_cat), 0.)
-    return uniform_names_cat
-
-
-def initialize_catalog(cat, self) :
-    ##### Combine or just open the catalog #####
+def initialize_catalog(cat) :
     path = None
     header = None
     if isinstance(cat, str) :
         path = cat
         cat, header = open_cat(cat)
-    ## To do: merge catalogs using match_cat2 instead of run_match
     elif isinstance(cat, list) :
-        path = os.path.dirname(cat[0])
-        run_match(cat[0], cat[1])
-        for i in range(len(cat)-3) :
-            run_match('matched_A_B.fits', cat[i+2])
-        matched_cat = run_match('matched_A_B.fits', cat[-1])
-        cat = Table(matched_cat[1].data)
-        os.remove('matched_A_B.fits')
+        raise NotImplementedError("Merging catalogs from a list of catalog paths is not implemented yet.")
+    elif not isinstance(cat, Table) :
+        raise TypeError(
+            'cat must be a file path (str), a list of paths, or an astropy.table.Table; '
+            f'got {type(cat).__name__}'
+        )
+    return cat, header, path
+
+def make_uniform_names_cat(cat, use_default_names=True) : #TO DO: add semimajor_axis and semiminor_axis as standard names for ellipticity parameters
+    uniform_names_cat = cat.copy()
+    colnames_mapping_dict = make_colnames_mapping_dict(cat, use_default_names=use_default_names)
+    if colnames_mapping_dict['ra'] is None :
+        raise ValueError("Coordinate columns not found in catalog. Standard names are \
+            ('ra', 'dec') or ('ALPHA_J2000', 'DELTA_J2000') or ('X_WORLD', 'Y_WORLD') \
+            or any lower-uppercase variation of these names. If you want to use custom names, \
+            use Catalog(cat, use_default_names=False) to manually select the columns.")
+
+    print('Using the following columns as coordinates and ellipticity parameters:\n', colnames_mapping_dict)
     
-    ##### Standardize the column names #####
-    uniform_names_cat = make_uniform_names_cat(cat, self)
-    return uniform_names_cat, path, header
-    
+    ### Adding the standard columns to the catalog from the colnames_mapping_dict ###
+    for colname, mapped_colname in colnames_mapping_dict.items() :
+        if mapped_colname is not None :
+            if colname in uniform_names_cat.colnames :
+                uniform_names_cat[colname] = uniform_names_cat[mapped_colname]
+            #elif colname in ['ra', 'dec'] :
+            #    uniform_names_cat.rename_column(mapped_colname, colname)
+            else :
+                uniform_names_cat.add_column( uniform_names_cat[mapped_colname], name=colname )
 
-
-
-
+    return uniform_names_cat, colnames_mapping_dict
 
 
 
 class Catalog :
-    def __init__(self, cat, image=None, workspace=None, color=[0., 1., 1., 0., 0.5], use_default_names=True, units=None, verbose=True) :
-        self.image = image
+    def __init__(self, cat, Image=None, workspace=None, color=[0., 1., 1., 0., 0.5], use_default_names=True, ellipticity_units=None, verbose=True) :
+        self.Image = Image
         self.workspace = workspace
         
         self.xy_axes = None
         self.use_default_names = use_default_names
-        self.units = units
+        self.ellipticity_units = ellipticity_units
         self.verbose = verbose
         
-        self.cat, self.path, self.header = initialize_catalog(cat, self)
+        cat, self.header, self.path = initialize_catalog(cat)
+
+        ##### Standardize the column names #####
+        self.cat, self._colnames_mapping_dict = make_uniform_names_cat(cat)
+
+        ##### If no Image instance is provided, create one with the mean coordinates of the catalog #####
+        if self.Image is None :
+            from .image import Image   # local import to avoid a circular import with image.py
+            ra_mean = float(np.mean(self.cat['ra']))
+            dec_mean = float(np.mean(self.cat['dec']))
+            self.Image = Image(wcs=(ra_mean, dec_mean), workspace=self.workspace)
+        if self.Image.ImageView is None :
+            self.Image.plot_image()
+        
+        ##### Add filler ellipticity columns if not found in the catalog #####
+        if self._colnames_mapping_dict['a'] is None :
+            size = np.min([self.Image.image_data.shape[0], self.Image.image_data.shape[1]]) / 1000
+            self.cat['a'] = np.full(len(self.cat), size)
+            self.cat['b'] = np.full(len(self.cat), size)
+            self.cat['theta'] = np.full(len(self.cat), 0.)
+
+        ##### Add the image coordinates #####
+        x, y = self.Image.world_to_image(self.cat['ra'], self.cat['dec'], unit='deg')
+        self.cat['x'] = x
+        self.cat['y'] = y
+
+        ##### Adjust the ellipticity parameters to the image units #####
+        self.adjust_ellipticity_parameters_to_image_units()
+
+
         self.qtItems = [] #np.empty(len(self.cat), dtype=PyQt5.QtWidgets.QGraphicsEllipseItem)
         #self.qtItems = [PyQt5.QtWidgets.QGraphicsEllipseItem() for _ in range(len(self.cat))]
         self.qtItems_column = [] #np.empty(len(self.cat), dtype=pg.TextItem)
         #self.qtItems = np.empty(len(self.cat), dtype=utils.utils_classes.selectable_ellipse.SelectableEllipse)
         self.color = color if color is not None else [0., 1., 1., 0.5, 0.]
         self.selection_mask = np.full(len(self.cat), False)
-        self.selection_regions = []
-        self.Scatter_widget = None
         self.x_axis_cleaned = np.full(len(self.cat), None)
         self.y_axis_cleaned = np.full(len(self.cat), None)
+        self.Scatter_widget = None
         
         #self.is_plotted = False
         #self.is_plotted_column = False
@@ -162,6 +148,26 @@ class Catalog :
         if self.verbose :
             print(*args, **kwargs)
     
+    def adjust_ellipticity_parameters_to_image_units(self, ellipticity_units=None) :
+        if ellipticity_units is not None :
+            self.ellipticity_units = ellipticity_units
+        
+        if self._colnames_mapping_dict['a'] == 'A_IMAGE' and self._colnames_mapping_dict['b'] == 'B_IMAGE' and ellipticity_units is None :
+            self._vprint("Ellipticity parameters are 'A_IMAGE' and 'B_IMAGE' from the catalog. \
+                          Make sure you are currently using an image with the same WCS as the one used to create the catalog.")
+        else :
+            if self.ellipticity_units is None :
+                self.ellipticity_units = input(f"Ellipticity columns are: {self._colnames_mapping_dict['a']} and {self._colnames_mapping_dict['b']}. \
+                                                 What are the units? [PIXEL][arcsec][deg]").strip().lower()
+                if self.ellipticity_units not in ['arcsec', 'deg'] :
+                    self._vprint("Using default units 'pixel'.")
+            if self.ellipticity_units == 'deg' :
+                self.cat.replace_column( 'a', self.cat['a']/(self.Image.pix_deg_scale) )
+                self.cat.replace_column( 'b', self.cat['b']/(self.Image.pix_deg_scale) )
+            elif self.ellipticity_units == 'arcsec' :
+                self.cat.replace_column( 'a', self.cat['a']/(self.Image.pix_deg_scale*3600) )
+                self.cat.replace_column( 'b', self.cat['b']/(self.Image.pix_deg_scale*3600) )
+
     def make_mask_naninf(self, xy_axes) :
         x_axis = self.cat[xy_axes[0]]
         y_axis = self.cat[xy_axes[1]]
@@ -211,7 +217,7 @@ class Catalog :
     
             # Get ellipse position and size for offset calculation
             x = self.cat['x'][i]
-            y = self.image.image_data.shape[0] - self.cat['y'][i]  # Flip y to match PyQtGraph convention
+            y = self.Image.image_data.shape[0] - self.cat['y'][i]  # Flip y to match PyQtGraph convention
             semi_major = self.cat['a'][i]
             semi_minor = self.cat['b'][i]
     
@@ -223,7 +229,7 @@ class Catalog :
             font.setPointSize(15)
             text_item.setFont(font)
 
-            self.image.ImageView.addItem(text_item)
+            self.Image.ImageView.addItem(text_item)
             self.qtItems_column.append(text_item)
     
     def clear(self) :
@@ -231,17 +237,17 @@ class Catalog :
         self.clear_column()
     
     def clear_ellipses(self) :
-        #qtItems_list = self.image.ImageView.getView().allChildItems()
+        #qtItems_list = self.Image.ImageView.getView().allChildItems()
         self._vprint('Clearing galaxies...')
         for qtItem in self.qtItems :
-            self.image.ImageView.removeItem(qtItem)
+            self.Image.ImageView.removeItem(qtItem)
             del qtItem
         self.qtItems.clear()
     
     def clear_column(self) :
         self._vprint('Clearing column labels...')
         for text_item in self.qtItems_column:
-            self.image.ImageView.removeItem(text_item)
+            self.Image.ImageView.removeItem(text_item)
             del text_item
         self.qtItems_column.clear()
     
@@ -255,11 +261,11 @@ class Catalog :
         if color is None :
             color = self.color
         #make the flip to accomosate pyqtgraph's plotting conventions
-        y = self.image.image_data.shape[0] - y
+        y = self.Image.image_data.shape[0] - y
         angle = -angle
         #####################################################################
         if marker==None or marker=='ellipse' :
-            if self.Scatter_widget==None :
+            if self.Scatter_widget is None :
                 scatter_pos = None
             else :
                 scatter_pos = (self.x_axis_cleaned[idx], self.y_axis_cleaned[idx])
@@ -281,7 +287,7 @@ class Catalog :
             
             to_plot.setData([x], [y])
         
-        self.image.ImageView.addItem(to_plot)
+        self.Image.ImageView.addItem(to_plot)
         return to_plot
     
     def make_selection_panel(self, xy_axes=None) :
@@ -303,10 +309,10 @@ class Catalog :
         self.Scatter_widget.autoRange()
         #self.Scatter_widget.setSizePolicy(pg.QtWidgets.QSizePolicy.Fixed, pg.QtWidgets.QSizePolicy.Expanding)
 
-        if self.image.ImageView.ui.histogram.isVisible() :
-            self.image.toggle_right_side_bar()
+        if self.Image.ImageView.ui.histogram.isVisible() :
+            self.Image.toggle_right_side_bar()
 
-        self.image.QSplitter.addWidget(self.Scatter_widget)
+        self.Image.QSplitter.addWidget(self.Scatter_widget)
         
         if xy_axes is not None :
             self.Scatter_widget.setLabel('bottom', xy_axes[0])
@@ -319,24 +325,24 @@ class Catalog :
         self.Scatter_widget.hide()
         del self.Scatter_widget
         self.Scatter_widget = None
-        if not self.image.ImageView.ui.histogram.isVisible() :
-            self.image.toggle_right_side_bar()
+        if not self.Image.ImageView.ui.histogram.isVisible() :
+            self.Image.toggle_right_side_bar()
     
     def make_image_ROI(self) :
         """
         Creates an ellipse ROI to add elliptic sources to the catalog by drawing them by hand.
         """
-        center_y = self.image.image_data.shape[0]/2
-        center_x = self.image.image_data.shape[1]/2
-        self.image_ROI = ellipse_maker_ROI([center_x-200, center_y-100], [400, 200], self.image.ImageView, self.image.QMainWindow, self.cat)
+        center_y = self.Image.image_data.shape[0]/2
+        center_x = self.Image.image_data.shape[1]/2
+        self.image_ROI = ellipse_maker_ROI([center_x-200, center_y-100], [400, 200], self.Image.ImageView, self.Image.QMainWindow, self.cat)
         make_handles(self.image_ROI)
-        self.image.ImageView.addItem(self.image_ROI)
+        self.Image.ImageView.addItem(self.image_ROI)
         
     def make_selection_ROI(self) :
         """
         Creates a rectangle ROI to select all sources inside of it.
         """
-        self.image.QWidget.cat = self
+        self.Image.QWidget.cat = self
         self.select_sources = SelectSources(self)
         
     def save_selection_mask(self, path=None) :
@@ -349,21 +355,21 @@ class Catalog :
         self.selection_mask = np.load(self.selection_mask_path)
         
     def save_selection_regions(self, path=None) :
-        self.selection_regions_path = self.make_path(path, self.image.image_path, 'selection_regions.npy')
+        self.selection_regions_path = self.make_path(path, self.Image.image_path, 'selection_regions.npy')
         np.save(self.selection_regions_path, self.selection_regions)
         
     def load_selection_regions(self, path=None, name='selection_regions.npy') :
-        self.selection_regions_path = self.make_path(path, self.image.image_path, name)
+        self.selection_regions_path = self.make_path(path, self.Image.image_path, name)
         self.selection_regions = np.load(self.selection_regions_path).tolist()
         
-        size_y = self.image.ImageView.image.shape[0]
+        size_y = self.Image.ImageView.image.shape[0]
         for rect_params in self.selection_regions :
             indiv_mask = InRectangle(self.cat['x'], size_y - self.cat['y'], rect_params)
             self.selection_mask[indiv_mask] = True
         
         fig, ax = plt.subplots()
         ax.axis('equal')
-        size = max(self.image.ImageView.image.shape[0], self.image.ImageView.image.shape[1])
+        size = max(self.Image.ImageView.image.shape[0], self.Image.ImageView.image.shape[1])
         #ax.invert_yaxis()
         ax.set_ylim([size+2000, -2000])
         ax.set_xlim([-4000, size+4000])
@@ -400,9 +406,9 @@ class Catalog :
         facecolor[-1] = 0
         ellipse = Ellipse( (x, y), a, b, angle=theta, facecolor=facecolor, edgecolor=edgecolor, lw=linewidth )
         if ax is None :
-            self.image.mpl_ax.add_artist(ellipse)
+            self.Image.mpl_ax.add_artist(ellipse)
             if text is not None :
-                #self.image.mpl_ax.text(x-1.5*b*np.abs(np.sin(theta)), y-1.5*b*np.abs(np.cos(theta)), text, color=edgecolor[:3], \
+                #self.Image.mpl_ax.text(x-1.5*b*np.abs(np.sin(theta)), y-1.5*b*np.abs(np.cos(theta)), text, color=edgecolor[:3], \
                 #                 ha='right', va='top')
                 offset = 0.85
                 theta_modulo = theta%180 * np.pi/180
@@ -412,7 +418,7 @@ class Catalog :
                 else :
                     x_text, y_text = x-offset*b*np.abs(np.sin(theta_modulo)), y-offset*b*np.abs(np.cos(theta_modulo))
                     horizontalalignment, verticalalignment = 'right', 'top'
-                self.image.mpl_ax.text( x_text, y_text, text, c=text_color, alpha=1, fontsize=15, \
+                self.Image.mpl_ax.text( x_text, y_text, text, c=text_color, alpha=1, fontsize=15, \
                                               ha=horizontalalignment, va=verticalalignment, \
                                               bbox=dict(facecolor=edgecolor[:3], alpha=text_alpha, edgecolor='none') )
         else :
@@ -434,7 +440,7 @@ class Catalog :
     
     def export_to_mult_file(self, file_path=None) :
         if file_path is None :
-            file_path = os.path.join(os.path.dirname(self.image.image_path), 'mult.lenstool')
+            file_path = os.path.join(os.path.dirname(self.Image.image_path), 'mult.lenstool')
         
         sub_cat = self.cat[self.selection_mask] if True in self.selection_mask else self.cat
         
@@ -484,8 +490,8 @@ class Catalog :
         cat = cat.copy()
         
         if units=='pixel' :
-            cat['a'] *= self.image.pix_deg_scale*3600
-            cat['b'] *= self.image.pix_deg_scale*3600
+            cat['a'] *= self.Image.pix_deg_scale*3600
+            cat['b'] *= self.Image.pix_deg_scale*3600
             self._vprint("Converting pixel units to arcsec")
         elif units=='deg' :
             cat['a'] *= 3600
@@ -521,21 +527,21 @@ class Catalog :
         
         for i, galaxy in enumerate(sorted_cat) :
             mag = galaxy[mag_col] if mag_col is not None else 0.0
-            lines.append( '%d %f %f %f %f %f %f 0.\n' % (i+1, galaxy['ra'], galaxy['dec'], galaxy['a'], galaxy['b'], galaxy['theta']-self.image.orientation, mag) )
+            lines.append( '%d %f %f %f %f %f %f 0.\n' % (i+1, galaxy['ra'], galaxy['dec'], galaxy['a'], galaxy['b'], galaxy['theta']-self.Image.orientation, mag) )
         
         if file_path is None :
             if self.path is not None :
                 file_path = os.path.join( os.path.dirname(self.path), 'exported_potfile.lenstool')
             else :
-                file_path = os.path.join( os.path.dirname(self.image.image_path), 'exported_potfile.lenstool')
+                file_path = os.path.join( os.path.dirname(self.Image.image_path), 'exported_potfile.lenstool')
         self._vprint('Exporting selected sources to ' + file_path)
         with open(file_path, 'w') as file:
             file.writelines(lines)
     
     #def transfer_col(self, col_to_transfer) :
-    #    if self.image.imported_cat is not None :
-    #        if col_to_transfer in self.image.imported_cat.cat.colnames :
-    #            temp_cat = match_cat2([self.cat, self.image.imported_cat.cat], keep_all_col=True, fill_in_value=-1)
+    #    if self.Image.imported_cat is not None :
+    #        if col_to_transfer in self.Image.imported_cat.cat.colnames :
+    #            temp_cat = match_cat2([self.cat, self.Image.imported_cat.cat], keep_all_col=True, fill_in_value=-1)
     #            if col_to_transfer in self.cat.colnames :
     #                col_to_transfer = col_to_transfer + '_CAT2'
     #            self.cat[col_to_transfer] = temp_cat[col_to_transfer]
@@ -558,7 +564,7 @@ class Catalog :
                 else :
                     source_cat = None
             else :
-                source_cat = getattr(self.image, which_cat, None)
+                source_cat = getattr(self.Image, which_cat, None)
     
         if source_cat is not None :
             if col_to_transfer in source_cat.cat.colnames:
@@ -577,7 +583,9 @@ class Catalog :
             self._vprint(f'No {which_cat}')
     
     def export_to_LaTeX(self, columns=[], file_path=None, use_best_fit_value=False, deluxetable=True, blank_str='...') :
-        return catalog_to_latex(self, columns=columns, file_path=file_path, use_best_fit_value=use_best_fit_value, deluxetable=deluxetable, blank_str=blank_str)
+        if file_path is None and self.path is not None :
+            file_path = os.path.join(os.path.dirname(self.path), 'catalog_latex_table.txt')
+        return catalog_to_latex(self.cat, columns=columns, file_path=file_path, use_best_fit_value=use_best_fit_value, deluxetable=deluxetable, blank_str=blank_str)
     
     #def export_thumbnails(self, mask=None, group_images=True) :
     #    if mask is None :

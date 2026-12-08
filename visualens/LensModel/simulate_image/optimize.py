@@ -17,7 +17,7 @@ def is_mpi_running():
     mpi_vars = ['OMPI_COMM_WORLD_SIZE', 'PMI_SIZE', 'PMIX_SIZE']
     return any(var in os.environ for var in mpi_vars)
 
-def optimize(imsim, fitting_kwargs_list=None) :
+def optimize(imsim, fitting_kwargs_list=None, plot=False) :
     print('Starting optimization')    
     #kwargs_lens_empty = [{} for _ in imsim.LensModel_list]
     lens_params = [imsim.lm_dict_opt['kwargs_init']['kwargs_lens'], imsim.lm_dict_opt['kwargs_sigma']['kwargs_lens'], imsim.lm_dict_opt['kwargs_fixed']['kwargs_lens'], imsim.lm_dict_opt['kwargs_lower']['kwargs_lens'], imsim.lm_dict_opt['kwargs_upper']['kwargs_lens']]
@@ -55,8 +55,9 @@ def optimize(imsim, fitting_kwargs_list=None) :
                                          'init_samples': imsim.chain_list[0], 're_use_samples': True}]]
         imsim.result_kwargs = fitting_seq.best_fit()
 
-    #for i in range(len(chain_list)):
-    chain_plot.plot_chain_list(imsim.chain_list, 0)
+    if plot :
+        #for i in range(len(chain_list)):
+        chain_plot.plot_chain_list(imsim.chain_list, 0)
     
     if False :
         sampler_type, samples_mcmc, param_mcmc, dist_mcmc  = imsim.chain_list[1]

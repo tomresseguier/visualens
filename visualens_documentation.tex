@@ -1,0 +1,322 @@
+\documentclass[11pt]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\pkg}[1]{\textsc{#1}}
+
+\lstdefinestyle{py}{
+  language=Python,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{green!40!black}\itshape,
+  stringstyle=\color{red!50!black},
+  showstringspaces=false,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  rulecolor=\color{black!25},
+  backgroundcolor=\color{black!3},
+  breaklines=true,
+  aboveskip=0.8em,
+  belowskip=0.6em,
+  xleftmargin=0.5em,
+  xrightmargin=0.5em,
+}
+\lstset{style=py}
+
+\title{
+\begin{center}
+%\vspace{1cm}
+{\rule{9cm}{0.1mm}}\\
+\vspace{4mm}
+\Huge{\textbf{\texttt{visualens}}}\\
+\vspace{4mm}
+\large{A visual interface for lens models, astronomical images and catalogs}\\
+\vspace{3mm}
+{\rule{9cm}{0.1mm}}\\
+\end{center}
+}
+\author{\textit{Tom Resseguier - November 2026}}
+%\date{\small \textit{November 2026}}
+\date{}
+
+
+\begin{document}
+\maketitle
+
+%--------------------------------------------------------------------------
+\begin{abstract}
+\pkg{visualens} is a \pkg{PyQt}-based Python package to explore, manipulate and produce custom science products from astronomical images, source catalogs and gravitational lens models. The main idea is to link these three types of data seamlessly to perform common operations between them automatically. \pkg{visualens} provides a graphical user interface (GUI), and is meant to be used either solely in this interface, or as part of a broader workflow using notebooks or an IDE. The objects displayed, created or modified through the GUI are accessible as attributes of the \code{Visualens} class, which we will refer to as \textit{workspace} in this documentation. Anything done visually can therefore be inspected, scripted, saved, and post-processed from a Jupyter notebook or any Python script, and anything done in the notebook is immediately reflected in the GUI. Most of the lensing calculations are performed by \pkg{Lenstool}'s lensing engine, and \pkg{visualens}'s full capabilities, in particular the extraction of lens models' statistics from MCMC chains, are currently only available for lens model input and output files created for and by \pkg{Lenstool}.
+\end{abstract}
+
+%--------------------------------------------------------------------------
+\section{Installation}
+
+\pkg{Lenstool} should be installed through conda before the package itself. Lens-modeling functions require \pkg{Lenstool}; images and catalogs work without it.
+
+\begin{lstlisting}[language=bash]
+conda create -n visualens_env -c conda-forge lenstool astropy matplotlib \
+      ipykernel ipywidgets ipyevents lenstronomy python==3.12.15
+conda activate visualens_env
+pip install visualens
+\end{lstlisting}
+
+Some IDEs (e.g.\ Spyder) conflict with \pkg{PyQt}; install your IDE inside the conda environment.
+Running \code{visualens} from the command line opens an empty workspace.
+
+%--------------------------------------------------------------------------
+\section{Design philosophy: the GUI is a view on the workspace}
+
+The central object is \code{Visualens}. It owns the data and the windows, and the GUI side panel
+only calls the same public methods that are available from code.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+\textbf{Attribute} & \textbf{Type} & \textbf{Content}\\
+\midrule
+\code{vl.image}       & \code{Image}          & The displayed image: pixel data, WCS, header, viewer windows.\\
+\code{vl.catalog}     & \code{Catalog}        & Most recently imported catalog.\\
+\code{vl.catalogs}    & \code{list[Catalog]}  & All imported catalogs, in import order (the ``Cat 1, Cat 2, \dots'' tabs of the GUI).\\
+\code{vl.lens_model}  & \code{LensModel}      & The imported \pkg{Lenstool} model, with its derived catalogs, maps and samples.\\
+\code{vl.side_panel}  & \code{QTabWidget}     & The GUI side panel (Image / Catalog / Lens model tabs).\\
+\code{vl.signals}     & \code{QObject}        & Qt signals (\code{image_changed}, \code{catalogs_changed}, \code{lens_model_changed}) emitted when the workspace changes; the panel subscribes to them to stay in sync.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{Everything is reachable from code.} Each catalog (imported catalogs, the multiple images,
+predicted sources and images, cluster members) is a \code{Catalog} wrapping an
+\code{astropy.table.Table} in \code{.cat}; the current selection is a boolean NumPy array in
+\code{.selection_mask}; the lens model exposes its \pkg{Lenstool} parameters, MCMC samples, lensing
+maps and the underlying \pkg{Lenstool} wrapper (\code{vl.lens_model.lt}) as plain attributes. There is
+no hidden state in the GUI: ticking a checkbox, moving the redshift slider or selecting galaxies
+with the mouse simply updates these attributes, and conversely modifying them in a notebook cell and
+calling the matching \code{plot()} method updates the display.
+
+\begin{lstlisting}
+vl.catalog.cat['color'] = vl.catalog.cat['f115w_mag'] - vl.catalog.cat['f200w_mag']  # edit data in code
+vl.catalog.plot()                                                                    # ...GUI follows
+
+selected = vl.catalog.cat[vl.catalog.selection_mask]   # galaxies selected with the mouse
+selected.write('cluster_members.fits', overwrite=True) # ...analysed in the notebook
+\end{lstlisting}
+
+%--------------------------------------------------------------------------
+\section{Quick start}
+
+In a Jupyter notebook, a Qt event loop must be running. Put this in the first cell:
+
+\begin{lstlisting}
+%gui qt5
+import sys
+from PyQt5.QtWidgets import QApplication
+app = QApplication.instance()
+if app is None:
+    app = QApplication(sys.argv)
+
+from visualens import Visualens
+vl = Visualens('image.fits')      # or Visualens() for an empty workspace
+\end{lstlisting}
+
+A viewer window opens. The button \code{☰} in its top-left corner toggles the side panel, which has
+three tabs: \emph{Image}, \emph{Catalog} and \emph{Lens model}. Each tab has an ``Open\dots'' button
+that is equivalent to the following calls.
+
+\begin{lstlisting}
+vl.open_image('image.fits')                       # replaces vl.image
+vl.open_catalog('catalog.fits')                   # appended to vl.catalogs, set as vl.catalog
+vl.open_lens_model('/abs/path/to/model_dir')      # sets vl.lens_model
+\end{lstlisting}
+
+Each of these returns the created object (\code{Image}, \code{Catalog} or \code{LensModel}).
+\code{open_catalog} also accepts an \code{astropy.table.Table} directly. The GUI file pickers are the
+same methods with a \code{_dialog} suffix (e.g.\ \code{open_catalog_dialog()}).
+
+%--------------------------------------------------------------------------
+\section{Package components}
+
+\subsection{\code{Visualens}: the workspace}
+
+Besides the \code{open_*} methods above, the workspace manages the windows:
+
+\begin{itemize}[nosep]
+  \item \code{reopen_main_window()}: re-show the viewer if it was closed; catalog and lens model
+        overlays are redrawn.
+  \item \code{plot_secondary_image()}: open an independent second window on the same image.
+  \item \code{toggle_split4()}: switch between one viewer and a $2\times2$ grid of linked views.
+  \item \code{vl.image.link_zoom()}, \code{link_pan()}, \code{link_zoom_and_pan()} (and the
+        \code{unlink_*} counterparts): synchronise the views.
+\end{itemize}
+
+\subsection{\code{Image}}
+
+Created from a FITS file (grayscale, or RGB with \code{RED}/\code{GREEN}/\code{BLUE} extensions), or
+as an empty placeholder: \code{Image(wcs=(ra, dec))} builds a blank 10\,arcmin field centred on the
+given position, which is how a catalog or a model can be displayed without any picture.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{Attribute / method} & \textbf{Description}\\
+\midrule
+\code{image_data}, \code{wcs}, \code{header}   & Pixel array, \code{astropy.wcs.WCS} and FITS header.\\
+\code{pix_deg_scale}, \code{orientation}        & Pixel scale (deg/pixel) and position angle of the image.\\
+\code{world_to_image(ra, dec)}, \code{image_to_world(x, y)} & Coordinate conversions (degrees).\\
+\code{boost()}, \code{unboost()}                & Contrast/luminosity-enhanced display of RGB images (cached to disk).\\
+\code{rotate(angle)}                            & Reproject onto a rotated grid (north up by default); saves a new FITS file.\\
+\code{plot_image_mpl()}, \code{add_scale_bar()} & Publication-style \pkg{matplotlib} figure; angular or physical scale bar.\\
+\code{hand_selected_catalog}                    & Positions picked by double-clicking on the image.\\
+\code{export_hand_selection_as_mult_file(path)} & Export the hand-picked positions as a \pkg{Lenstool} multiple-image file.\\
+\code{cosmo}, \code{set_cosmo(name)}            & \code{astropy} cosmology (\code{'FlatLambdaCDM'}, \code{'Planck18'}, \code{'WMAP9'}).\\
+\code{ImageView}, \code{QMainWindow}            & The underlying \pkg{pyqtgraph} view and Qt window, for advanced customisation.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{FilterImage} (a subclass for single-band images) additionally reads the filter name, pivot
+wavelength and PSF from the header and surrounding directories.
+
+\subsection{\code{Catalog}}
+
+A catalog may be a FITS or ASCII/CSV file path, or an \code{astropy.table.Table}. Column names are
+standardised on import (recognised aliases include \code{ALPHA_J2000}/\code{DELTA_J2000},
+\code{X_WORLD}/\code{Y_WORLD}, \dots) and the following columns are always available in
+\code{.cat}: \code{ra}, \code{dec} (degrees), \code{x}, \code{y} (image pixels), and the ellipse
+parameters \code{a}, \code{b}, \code{theta}. Any extra column of the original catalog is preserved.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{Attribute / method} & \textbf{Description}\\
+\midrule
+\code{cat}                                     & The \code{astropy.table.Table}; freely editable (add columns, filter rows\dots).\\
+\code{selection_mask}                          & Boolean array of the objects selected (by clicking, by a selection box, or by code).\\
+\code{plot(scale, color, marker, ...)}          & Draw the objects as selectable ellipses or markers; \code{clear()} removes them.\\
+\code{plot_column(name)}                       & Write the value of one column next to every object.\\
+\code{make_selection_panel(xy_axes=[x, y])}   & Open a scatter plot of two columns (e.g.\ a red-sequence colour--magnitude diagram); \emph{Shift}+drag selects objects, which are highlighted both in the plot and on the image. \code{remove_selection_panel()} closes it.\\
+\code{save_selection_mask()}, \code{load_selection_mask()} & Persist the selection to \code{.npy}.\\
+\code{transfer_col(name, index=None)}          & Cross-match with another imported catalog (default: \code{vl.catalog}; otherwise \code{vl.catalogs[index]}) and copy a column.\\
+\code{export_to_mult_file(path)}               & Write the selection as a \pkg{Lenstool} multiple-image file.\\
+\code{export_to_potfile(path, units, mag_col)} & Write the selection as a \pkg{Lenstool} potfile (cluster-member scaling relation).\\
+\code{export_to_LaTeX(columns, ...)}            & Export columns as a LaTeX (\code{deluxetable}) table.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{\code{LensModel}}
+
+\code{vl.open_lens_model(model_dir)} takes a \pkg{Lenstool} run directory (or the path of its
+\code{.par} or \code{best.par} file). It reads the parameter files, the multiple-image file, the
+potfile and, when present, the MCMC output (\code{bayes.dat}, \code{burnin.dat}, \code{chires.dat}).
+With \pkg{Lenstool} installed it also loads the model into \pkg{Lenstool}'s Python wrapper, and
+computes the predicted sources and images of all multiple images and their lensing quantities.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+\textbf{Attribute} & \textbf{Content}\\
+\midrule
+\code{param}, \code{param_best}  & Parsed input parameter file and \code{best.par} (nested dictionaries).\\
+\code{mult}                      & \code{Catalog} of the observed multiple images (with \code{family}, \code{broad_family}, \code{z}, \code{confidence}, \dots).\\
+\code{sources}                   & \code{Catalog} of the predicted source positions.\\
+\code{images}, \code{images_filtered} & \code{Catalog} of the predicted images (all, and with near-duplicates removed).\\
+\code{potfile}                   & \code{Catalog} of cluster members from the scaling relation.\\
+\code{families}, \code{broad_families}, \code{which} & Multiple-image systems, and the subset currently displayed.\\
+\code{z_lens}, \code{z_source}   & Lens redshift and current source-plane redshift.\\
+\code{lt}                        & The \pkg{Lenstool} Python wrapper itself, for low-level access.\\
+\code{kappa}, \code{shear}, \code{mu}, \code{tmu}, \code{rmu}, \code{alpha} & Convergence, shear, magnification (total, tangential, radial) and deflection maps at \code{z_source}, as NumPy arrays; the WCS is \code{_maps_wcs}.\\
+\code{critical_dict}, \code{caustics_dict} & Critical curves and caustics already computed, indexed by sample index then redshift (cached in \code{curves.pkl} and \code{samples_curves/}).\\
+\code{samples_df}, \code{samples_table}, \code{bayes_table}, \code{burnin_table} & MCMC samples and burn-in (\code{pandas} / \code{astropy}).\\
+\code{samples_dict}              & Per-image distributions of lensing quantities from \code{compute_uncertainties()}.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent Main methods:
+
+\begin{itemize}[nosep]
+  \item \code{set_which(names)}, \code{plot(which=None)}, \code{clear()}: choose which multiple-image systems are displayed and draw them.
+  \item \code{set_z_source(z)}: set the source-plane redshift; updates all maps and the critical curve / caustic.
+  \item \code{plot_convergence()}, \code{plot_magnification()}, \code{plot_shear()}, \code{plot_curves(which)}: overlay maps and curves on the image (colormap and opacity in \code{map_cmap}, \code{map_opacity}).
+  \item \code{add_lensing_columns(cat=None, z_source=None, overwrite=True)}: add \code{magnification}, \code{convergence}, \code{shear}, \code{gamma1}, \code{gamma2}, \code{time}, \code{tangential_magnification}, \code{radial_magnification}, \code{ra_source}, \code{dec_source} to a catalog (default: \code{vl.catalog.cat}).
+  \item \code{set_field_from_ROI()}: restrict the \pkg{Lenstool} computation field to the box drawn on the image (\emph{Shift}+drag).
+  \item \code{start_im2source()}: interactive, real-time predicted images of the source under the cursor (\emph{Esc} stops it); \code{start_extract_magnification_line()}: magnification profile along a line.
+  \item \code{compute_uncertainties(nsamples)}: propagate the MCMC samples to the lensing quantities of every multiple image (16/50/84th percentiles are added to \code{mult.cat}).
+  \item \code{compute_map_as(fits_file, which)}: compute a displacement, magnification, shear or convergence map on the pixel grid of any FITS file.
+  \item \code{plot_bayes()}, \code{plot_chi2()}: corner/correlation plots and $\chi^2$ trace; \code{make_latex()}: LaTeX table of the best-fit parameters with uncertainties; \code{write_optimized_param_file()}; \code{export_thumbnails()}.
+  \item \code{start_simulate_image()}: image simulator based on \pkg{lenstronomy} for visual forward modeling; the simulator is stored in \code{vl.lens_model.imsim}.
+\end{itemize}
+
+%--------------------------------------------------------------------------
+\section{Example notebook workflow}
+
+The following cells mix GUI interaction and plain Python on the same objects.
+
+\begin{lstlisting}
+vl = Visualens('RGB_cropped.fits')
+
+# 1. Import a photometric catalog and look at it as a table
+vl.open_catalog('phot-eazy_magRS.fits', ellipticity_units='pixel')
+vl.catalog.plot()
+vl.catalog.cat['f115w-f200w'] = vl.catalog.cat['f115w_mag'] - vl.catalog.cat['f200w_mag']
+
+# 2. Select cluster members on a colour-magnitude diagram (Shift+drag in the GUI) ...
+vl.catalog.make_selection_panel(xy_axes=['f200w_mag', 'f115w-f200w'])
+\end{lstlisting}
+\begin{lstlisting}
+# ... and use the selection from code
+members = vl.catalog.cat[vl.catalog.selection_mask]
+print(len(members), 'cluster members')
+vl.catalog.export_to_potfile('potfile.lenstool', mag_col='f200w_mag')
+
+# 3. Load a Lenstool model (this moves the working directory to the model directory)
+lm = vl.open_lens_model('/abs/path/to/model/')
+lm.set_which(['1', 'B'])            # systems to display
+lm.plot()
+lm.set_z_source(6.2)                # recomputes maps; draws the critical curve
+\end{lstlisting}
+\begin{lstlisting}
+# 4. Everything is a plain attribute: use it like any other data
+import numpy as np
+mu = np.abs(lm.mu)                                     # magnification map at z = 6.2
+print(lm.mult.cat['id', 'z', 'magnification'])         # multiple images and their magnification
+print(lm.samples_df.describe())                        # MCMC samples
+lm.add_lensing_columns(cat=vl.catalog.cat, z_source=6.2, overwrite=True)
+vl.catalog.cat[vl.catalog.cat['magnification'] > 10].write('highly_magnified.fits')
+\end{lstlisting}
+
+%--------------------------------------------------------------------------
+\section{Practical notes for notebook use}
+
+\begin{itemize}
+  \item \textbf{Qt event loop.} Run \texttt{\%gui qt5} (and create the \code{QApplication}) before
+        instantiating \code{Visualens}; the windows then remain responsive while cells execute. When
+        running a script instead of a notebook, call \code{app.exec()} at the end.
+  \item \textbf{Closed windows.} If the viewer is closed, the Python objects are unaffected;
+        \code{vl.reopen_main_window()} restores the viewer and re-draws all overlays.
+  \item \textbf{Working directory.} Opening a lens model changes the current directory to the model
+        directory (required by \pkg{Lenstool}); pass absolute paths. \pkg{Lenstool} may overwrite some of
+        its output files in that directory when recomputing predictions.
+  \item \textbf{Non-interactive calls.} Some functions ask questions on the console when a parameter is
+        missing (e.g.\ the units of the ellipse columns on \code{open_catalog}, or the magnitude column in
+        \code{export_to_potfile}). Pass \code{ellipticity_units=} and \code{mag_col=} explicitly to run
+        notebooks unattended. Likewise pass explicit paths to the \code{export_*} functions when the image
+        has no FITS file on disk.
+  \item \textbf{Without \pkg{Lenstool}.} The model is loaded with limited capabilities (parameter files,
+        catalogs, MCMC samples, no lensing computations), and a warning is issued on import.
+  \item \textbf{Testing.} \code{pytest} runs headless (\code{QT_QPA_PLATFORM=offscreen}) and does not
+        require \pkg{Lenstool}.
+\end{itemize}
+
+\end{document}

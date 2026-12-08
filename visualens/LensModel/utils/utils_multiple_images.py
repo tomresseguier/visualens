@@ -8,6 +8,7 @@ import pyqtgraph as pg
 from astropy.table import Table
 from collections import defaultdict
 
+from ...catalog import Catalog
 from ...utils.utils_plots.plot_utils_general import make_palette, adjust_luminosity, adjust_contrast, plot_scale_bar, plot_image_mpl
 from ...utils.utils_astro.utils_general import relative_to_world
 from ...utils.utils_astro.cat_manip import match_cat2
@@ -37,9 +38,9 @@ def make_full_color_function(families) :
     return make_full_color_dict
 
 
-def import_multiple_images(LensModel, mult_file_path_or_cat, image, units=None, AttrName='mult', marker='o', saturation=0.8, alpha=[1,0], scale=1.) :
+def import_multiple_images(LensModel, mult_file_path_or_cat, ellipticity_units=None, AttrName='mult', marker='o', saturation=0.8, alpha=[1,0], scale=1.) :
     if type(mult_file_path_or_cat)==str :
-        multiple_images = Table(names=['id','family','broad_family','ra','dec','a','b','theta','z_in','mag','z_opt', 'z','confidence'], dtype=['str','str','str',*['float',]*10])
+        multiple_images = Table(names=['id','family','broad_family','ra','dec','a','b','theta','z_in','mag','z_opt', 'z','confidence'], dtype=['U16','U16','U16',*['float',]*10])
         with open(mult_file_path_or_cat, 'r') as mult_file:
             for line in mult_file:
                 cleaned_line = line.strip()
@@ -52,7 +53,7 @@ def import_multiple_images(LensModel, mult_file_path_or_cat, image, units=None, 
                     row.append(np.nan) # z
                     row.append(np.nan) # confidence
                     multiple_images.add_row(row)
-        multiple_images['theta'] = multiple_images['theta'] - image.orientation
+        multiple_images['theta'] = multiple_images['theta'] - LensModel.Image.orientation
         no_z_in_mask = multiple_images['z_in']==0.
         multiple_images['z_in'][no_z_in_mask] = np.nan
     else :
@@ -65,7 +66,7 @@ def import_multiple_images(LensModel, mult_file_path_or_cat, image, units=None, 
         for i, m in enumerate(multiple_images) :
             m['z'] = m['z_in'] if not np.isnan(m['z_in']) else m['z_opt']
     
-    setattr(LensModel, AttrName, image.make_catalog(multiple_images, units=units, verbose=LensModel.verbose))
+    setattr(LensModel, AttrName, Catalog(multiple_images, Image=LensModel.Image, ellipticity_units=ellipticity_units, workspace=LensModel.workspace, verbose=LensModel.verbose))
     getattr(LensModel, AttrName).workspace = LensModel.workspace
     getattr(LensModel, AttrName)._default_saturation = saturation
     getattr(LensModel, AttrName)._default_alpha = alpha
@@ -113,6 +114,8 @@ def import_multiple_images(LensModel, mult_file_path_or_cat, image, units=None, 
     def plot_multiple_images(self, scale=scale, marker=marker, saturation=saturation, alpha=alpha, color=None, mpl=False, fontsize=9,
                              make_thumbnails=False, square_size=150, margin=50, distance=200, savefig=False, square_thumbnails=True,
                              boost=[2,1.5,1], linewidth=1.7, text_color='white', text_alpha=0.5) :
+        ### Here self will be the Catalog instance ###
+        
         self.clear()
         
         if color is not None :
@@ -165,10 +168,10 @@ def import_multiple_images(LensModel, mult_file_path_or_cat, image, units=None, 
         
         if make_thumbnails :
             if boost is not None :
-                adjusted_image = adjust_contrast(self.image.image_data, boost[0], pivot=boost[1])
+                adjusted_image = adjust_contrast(self.Image.image_data, boost[0], pivot=boost[1])
                 adjusted_image = adjust_luminosity(adjusted_image, boost[2])
             else :
-                adjusted_image = self.image.image_data
+                adjusted_image = self.Image.image_data
             
             group_images = True
             if group_images :
@@ -187,9 +190,9 @@ def import_multiple_images(LensModel, mult_file_path_or_cat, image, units=None, 
                 half_side = square_size // 2
                 
                 x_min = round( max( min( np.min(x_array) - margin, x_pix - half_side ), 0) )
-                x_max = round( min( max( np.max(x_array) + margin, x_pix + half_side ), self.image.image_data.shape[1]) )
+                x_max = round( min( max( np.max(x_array) + margin, x_pix + half_side ), self.Image.image_data.shape[1]) )
                 y_min = round( max( min( np.min(y_array) - margin, y_pix - half_side ), 0) )
-                y_max = round( min( max( np.max(y_array) + margin, y_pix + half_side ), self.image.image_data.shape[0]) )
+                y_max = round( min( max( np.max(y_array) + margin, y_pix + half_side ), self.Image.image_data.shape[0]) )
                 
                 if square_thumbnails :
                     x_side_size = x_max - x_min
@@ -208,7 +211,7 @@ def import_multiple_images(LensModel, mult_file_path_or_cat, image, units=None, 
                 plt.rc('font', **font)
                 
                 
-                #cropped_image = self.image.image_data[y_min:y_max, x_min:x_max, :]
+                #cropped_image = self.Image.image_data[y_min:y_max, x_min:x_max, :]
                 fig, ax = plot_image_mpl(adjusted_image, wcs=None, wcs_projection=False, units='pixel',
                                          pos=111, make_axes_labels=False, make_grid=False, crop=[x_min, x_max, y_min, y_max])
                 
@@ -227,10 +230,10 @@ def import_multiple_images(LensModel, mult_file_path_or_cat, image, units=None, 
                 
                 fig.show()
                     
-                plot_scale_bar(ax, deg_per_pix=self.image.pix_deg_scale, unit='arcsec',
+                plot_scale_bar(ax, deg_per_pix=self.Image.pix_deg_scale, unit='arcsec',
                                length=1 , color='white', linewidth=2, text_offset=0.01)
                 if savefig :
-                    fig.savefig(os.path.join(os.path.dirname(self.image.image_path), 'mult_' + group[0]), bbox_inches='tight', pad_inches=0)
+                    fig.savefig(os.path.join(os.path.dirname(self.Image.image_path), 'mult_' + group[0]), bbox_inches='tight', pad_inches=0)
                     
                 plt_framework(full_tick_framework=True, ticks='out', image=True, width='full', drawscaler=0.8, tickscaler=0.5, minor_ticks=False)
     
@@ -242,7 +245,7 @@ def import_multiple_images(LensModel, mult_file_path_or_cat, image, units=None, 
         if not hasattr(self, 'qtItems_column'):
             self.qtItems_column = []
         for text_item in self.qtItems_column:
-            self.image.ImageView.removeItem(text_item)
+            self.Image.ImageView.removeItem(text_item)
         self.qtItems_column.clear()
         
         if color is not None :
@@ -283,7 +286,7 @@ def import_multiple_images(LensModel, mult_file_path_or_cat, image, units=None, 
                     text_item = pg.TextItem( text, color=list( np.array(colors_dict[broad_family])*255 )[:3] )
                 
                 x = multiple_image['x']
-                y = self.image.image_data.shape[0] - multiple_image['y']  # Flip y to match PyQtGraph convention
+                y = self.Image.image_data.shape[0] - multiple_image['y']  # Flip y to match PyQtGraph convention
                 semi_major = multiple_image['a']
                 semi_minor = multiple_image['b']
                 offset = max(semi_major, semi_minor)
@@ -293,7 +296,7 @@ def import_multiple_images(LensModel, mult_file_path_or_cat, image, units=None, 
                 font.setPointSize(15)
                 text_item.setFont(font)
                 
-                self.image.ImageView.addItem(text_item)
+                self.Image.ImageView.addItem(text_item)
                 self.qtItems_column.append(text_item)
     
     

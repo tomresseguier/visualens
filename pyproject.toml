@@ -1,6 +1,6 @@
 [project]
 name = "visualens"
-version = "1.0.4"
+version = "1.0.5"
 authors = [
   { name="Tom Resseguier", email="tresseg1@jhu.edu" },
 ]
@@ -12,7 +12,7 @@ requires-python = "==3.12.*"
 dependencies = [
   "numpy>=1.21,<3",
   "scipy>=1.7,<2",                # spatial.cKDTree, spatial.distance.pdist
-  "astropy>=5.0,<9",              # Table, WCS, SkyCoord, cosmology (Planck18/WMAP9)
+  "astropy>=8.0,<9",              # Table, WCS, SkyCoord, cosmology (Planck18/WMAP9)
   "pandas>=1.4,<4",
   "matplotlib>=3.5,<4",           # `from matplotlib import colormaps` needs >=3.5
   "PyQt5>=5.15,<6",               # code imports PyQt5 directly (incl. `from PyQt5 import sip`)

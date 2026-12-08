@@ -7,7 +7,7 @@ from matplotlib import pyplot as plt
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QTabWidget, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
-    QLabel, QFileDialog, QCheckBox, QSlider, QComboBox,
+    QLabel, QFileDialog, QCheckBox, QSlider, QComboBox, QGridLayout,
 )
 
 from ..utils.utils_Qt.Special_QWidgets import PlotWidget_xyZooming
@@ -20,6 +20,7 @@ from .ui_state import CatalogUIState, LensModelUIState
 LT_Z_STEP = 0.5   # redshift slider step; 30 steps -> redshift range [0, 15]
 LT_Z_N_STEPS = 30
 BROAD_FAMILY_COLUMNS = 8
+PARAMETER_COLUMNS = 3
 MAP_CMAP_CHOICES = (
     'viridis', 'plasma', 'inferno', 'magma', 'cividis', 'turbo',
     'gray', 'hot', 'coolwarm', 'seismic', 'RdBu',
@@ -45,6 +46,7 @@ class ImageSidePanel(QTabWidget) :
         self._active_map_plot = None
         self._mag_contours_toggle = None
         self._mag_abs_checkbox = None
+        self._parameter_checkboxes = None
 
         self.image_tab = self._make_image_tab()
         self.catalog_tab, self.catalog_subtabs = self._make_catalog_tab()
@@ -243,6 +245,7 @@ class ImageSidePanel(QTabWidget) :
         """Chi2-vs-iteration plot and corner-plot button; only present if the model has burn-in/bayes tables."""
         container = self._optimization_container
         layout = container.layout()
+        self._parameter_checkboxes = None
         while layout.count() > 0 :
             widget = layout.takeAt(0).widget()
             if widget is not None :
@@ -286,18 +289,87 @@ class ImageSidePanel(QTabWidget) :
             layout.addWidget(plot_widget)
 
         if has_bayes :
+            parameters = lens_model.bayes_parameter_names()
+            if parameters :
+                layout.addWidget(self._make_parameter_selector(lens_model, parameters))
             corner_btn = QPushButton('Corner plot')
             corner_btn.clicked.connect(self._show_corner_plot)
             layout.addWidget(corner_btn)
 
         layout.addWidget(ControlBuilder.separator())
 
+    def _make_parameter_selector(self, lens_model, parameters) :
+        """Header (with All / None buttons) and ``PARAMETER_COLUMNS`` columns of parameter checkboxes, filled top to bottom then left to right."""
+        state = LensModelUIState.of(lens_model)
+        state.sync_parameters_with(parameters)
+
+        box = QWidget()
+        box_layout = QVBoxLayout(box)
+        box_layout.setContentsMargins(0, 0, 0, 0)
+
+        header_row = QHBoxLayout()
+        header_row.addWidget(QLabel('Corner plot parameters:'))
+        all_btn = QPushButton('All')
+        all_btn.clicked.connect(self._select_all_parameters)
+        header_row.addWidget(all_btn)
+        none_btn = QPushButton('None')
+        none_btn.clicked.connect(self._select_no_parameters)
+        header_row.addWidget(none_btn)
+        header_row.addStretch()
+        box_layout.addLayout(header_row)
+
+        grid_container = QWidget()
+        grid = QGridLayout(grid_container)
+        grid.setContentsMargins(0, 0, 0, 0)
+        # Fill column by column (top to bottom, then left to right).
+        n_rows = -(-len(parameters) // PARAMETER_COLUMNS)
+        for i, name in enumerate(parameters) :
+            checkbox = QCheckBox(str(name))
+            checkbox.setChecked(name in state.checked_parameters)
+            checkbox.toggled.connect(partial(self._on_parameter_toggled, name))
+            col, row = divmod(i, n_rows)
+            grid.addWidget(checkbox, row, col)
+        box_layout.addWidget(grid_container)
+        self._parameter_checkboxes = grid_container
+        return box
+
+    def _on_parameter_toggled(self, name, checked) :
+        lens_model = self.workspace.lens_model
+        if lens_model is None :
+            return
+        LensModelUIState.of(lens_model).set_parameter_checked(name, checked)
+
+    def _select_all_parameters(self) :
+        self._set_all_parameters(True)
+
+    def _select_no_parameters(self) :
+        self._set_all_parameters(False)
+
+    def _set_all_parameters(self, checked) :
+        lens_model = self.workspace.lens_model
+        if lens_model is None :
+            return
+        state = LensModelUIState.of(lens_model)
+        state.checked_parameters = set(lens_model.bayes_parameter_names()) if checked else set()
+        # Update the existing checkboxes in place (no need to rebuild the whole section).
+        container = getattr(self, '_parameter_checkboxes', None)
+        if container is None :
+            return
+        checkboxes = container.findChildren(QCheckBox)
+        with ControlBuilder.signals_blocked(*checkboxes) :
+            for checkbox in checkboxes :
+                checkbox.setChecked(checked)
+
     def _show_corner_plot(self) :
         lens_model = self._require_lens_model()
         if lens_model is None :
             return
+        selected = LensModelUIState.of(lens_model).checked_parameters_in_order(lens_model.bayes_parameter_names())
+        if not selected :
+            ControlBuilder.error(self._dialog_parent(), 'Failed to plot corner plot', 'No parameter selected.')
+            return
         try :
-            lens_model.plot_bayes()
+            lens_model.plot_bayes(selected)
             plt.show(block=False)
         except Exception as exc :
             ControlBuilder.error(self._dialog_parent(), 'Failed to plot corner plot', exc)
@@ -357,7 +429,7 @@ class ImageSidePanel(QTabWidget) :
         self._rebuild_broad_family_checkboxes()
 
     def _replot_lens_model_which(self, lens_model) :
-        for cat in (lens_model.mult, lens_model.source, lens_model.images_filtered, lens_model.potfile) :
+        for cat in (lens_model.mult, lens_model.sources, lens_model.images_filtered, lens_model.potfile) :
             if cat is None :
                 continue
             cat_state = CatalogUIState.existing(cat)
@@ -373,11 +445,12 @@ class ImageSidePanel(QTabWidget) :
             return
         z = self.lt_z_slider.value() * LT_Z_STEP
         try :
-            lens_model.set_z_source(
-                z,
-                plot_critical=self._is_checked(self._critical_curve_toggle),
-                plot_caustic=self._is_checked(self._caustic_curve_toggle),
-            )
+            lens_model.set_z_source(z)
+            # set_z_source() now plots both curves; honour the toggle states.
+            if not self._is_checked(self._critical_curve_toggle) :
+                lens_model.clear_curves(which='critical')
+            if not self._is_checked(self._caustic_curve_toggle) :
+                lens_model.clear_curves(which='caustic')
             self._replot_active_lens_map(lens_model)
         except Exception as exc :
             ControlBuilder.error(self._dialog_parent(), 'Failed to set redshift', exc)
@@ -395,7 +468,7 @@ class ImageSidePanel(QTabWidget) :
 
         for title, attr in (
             ('Multiple images', 'mult'),
-            ('Sources', 'source'),
+            ('Sources', 'sources'),
             ('Predicted images', 'images_filtered'),
             ('Cluster members', 'potfile'),
         ) :
@@ -608,11 +681,11 @@ class ImageSidePanel(QTabWidget) :
                 ControlBuilder.set_checked_silently(toggle, False)
                 return
             try :
-                lens_model.plot_lt_curve(which=which)
+                lens_model.plot_curves(which=which)
             except Exception as exc :
                 ControlBuilder.error(self._dialog_parent(), 'Failed to plot curve', exc)
         else :
-            lens_model.clear_lt_curve(which=which)
+            lens_model.clear_curves(which=which)
 
     def _start_on_the_fly_predicted_images(self) :
         lens_model = self._require_lens_model(need_redshift=True)

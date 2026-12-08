@@ -10,14 +10,14 @@ cosmo = get_default_cosmology()
 
 
 def get_dslds(zl, zs) :
-    Ds  = cosmo.angular_diameter_distance_z1z2(0 , zs)
-    Dls = cosmo.angular_diameter_distance_z1z2(zl, zs)
+    Ds  = cosmo.angular_diameter_distance(0 , zs)
+    Dls = cosmo.angular_diameter_distance(zl, zs)
     return Dls/Ds
 
 def get_DsDlDls(zl, zs) :
-    Dl  = cosmo.angular_diameter_distance_z1z2(0 , zl)
-    Ds  = cosmo.angular_diameter_distance_z1z2(0 , zs)
-    Dls = cosmo.angular_diameter_distance_z1z2(zl, zs)
+    Dl  = cosmo.angular_diameter_distance(0 , zl)
+    Ds  = cosmo.angular_diameter_distance(0 , zs)
+    Dls = cosmo.angular_diameter_distance(zl, zs)
     return Ds/Dl/Dls
 
 
@@ -44,7 +44,7 @@ def sigma0LENSTRONOMY_to_vdispLENSTOOL(sigma_0, rcore, rcut, zl, zs) :
         vdisp: vdisp in km/s
     """
     Sigma_0 = sigma_0 * SigmaCrit(zl, zs)
-    Dl = cosmo.angular_diameter_distance_z1z2(0 , zl)
+    Dl = cosmo.angular_diameter_distance(0 , zl)
     if type(rcore) != u.Quantity or getattr(rcore, 'unit', None) == u.arcsec :
         rcore = rcore * u.arcsec if type(rcore) != u.Quantity else rcore
         rcore = rcore.to(u.rad).value

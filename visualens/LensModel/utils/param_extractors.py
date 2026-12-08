@@ -114,7 +114,7 @@ def read_bayes_file(file_path, convert_to_kpc=True, z=None):
             else:
                 break
     
-    df = pd.read_csv(file_path, sep='\s+', comment='#', header=None)
+    df = pd.read_csv(file_path, sep=r'\s+', comment='#', header=None)
     df.columns = columns
     
     if convert_to_kpc :
@@ -127,6 +127,11 @@ def read_bayes_file(file_path, convert_to_kpc=True, z=None):
                     df = df.rename(columns={col: col[:-len('(arcsec)')] + '(kpc)'})
         else :
             raise ValueError("A redshift must be specified.")
+    
+    # Corner doesn't accept columns with slashes in the name anymore, so:
+    for col in list(df.columns) :
+        if '/' in col :
+            df = df.rename(columns={col: col.replace('/', '')})
     return df
 
 
@@ -250,6 +255,18 @@ def make_full_pot_dict(param_file_path, convert_to_kpc=False, z=None) :
                         full_pot_dict[pot].loc[j, 'name'] = full_pot_dict[pot]['name'][j] + '_kpc'
                         param_value_kpc = param_dict[pot_names_alt[i]][full_pot_dict[pot]['name'][j]]
                         full_pot_dict[pot].loc[j, 'value'] = str(param_value_kpc)
+                    for param_name in param_dict[pot_names_alt[i]] :
+                        if param_name + '_kpc' == full_pot_dict[pot]['name'][j] :
+                            param_value_arcsec = param_dict[pot_names_alt[i]][param_name]
+                            if z is not None :
+                                ang_diam_dist_value = cosmo.angular_diameter_distance(z).to('kpc').value #kpc in 1 rad
+                                kpc_per_arcsec = ang_diam_dist_value * 1.*u.arcsec.to(u.rad) #kpc in 1 arcsec
+                                param_value_kpc = param_value_arcsec * kpc_per_arcsec
+                                full_pot_dict[pot].loc[j, 'value'] = str(param_value_kpc)
+                            else :
+                                raise ValueError(f"Mismatch between parameter file and bayes.dat: \
+                                ({param_name} in parameter file but {full_pot_dict[pot]['name'][j]} in bayes.dat): \
+                                A redshift must be specified to convert between the two.")
     return full_pot_dict
 
 

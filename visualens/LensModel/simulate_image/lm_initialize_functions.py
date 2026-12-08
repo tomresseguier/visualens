@@ -13,9 +13,10 @@ def get_ROI_slider_init_dict_light_model() :
         'n_sersic': [0, 10, 'linear', 'triple_handle', None],
         'R_sersic': [1e-4, 10, 'log', 'triple_handle', 'link_size'],
         'q': [0.0, 1.0, 'linear', 'triple_handle', 'link_ratio'],
-        'phi': [0., np.pi, 'linear', 'triple_handle', 'link_angle'],
+        'phi': [-np.pi, np.pi, 'linear', 'triple_handle', 'link_angle'],
         'sigma': [1e-4, 10, 'log', 'triple_handle', 'link_size'],
-        'dpos': [1e-6, 0.2, 'log', 'single_handle', 'link_box'],
+        'dpos': [1e-6, 2.0, 'log', 'single_handle', 'link_box'],
+        # 'dpos': [1e-6, 0.2, 'log', 'single_handle', 'link_box'],
     }
     return slider_init_dict
     

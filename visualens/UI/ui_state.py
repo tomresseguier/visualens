@@ -117,15 +117,18 @@ class CatalogUIState :
         if not self.use_default_color :
             plot_kwargs.setdefault('color', np.array(cat.color, dtype=float))
         if self.plot :
+            print(len(cat.cat))
             cat.plot(**plot_kwargs)
         self.replot_column(cat, **plot_kwargs)
 
 
 @dataclass
 class LensModelUIState :
-    """Which broad multiple-image families are ticked in the Lens model tab."""
+    """Which broad multiple-image families and which model parameters are ticked in the Lens model tab."""
     checked_broad_families : set = field(default_factory=set)
     seen_broad_families : set = field(default_factory=set)
+    checked_parameters : set = field(default_factory=set)
+    seen_parameters : set = field(default_factory=set)
 
     _ATTR = '_ui_state'
 
@@ -151,3 +154,18 @@ class LensModelUIState :
 
     def checked_in_order(self, broad_families) :
         return [n for n in broad_families if n in self.checked_broad_families]
+
+    def sync_parameters_with(self, parameters) :
+        """Register ``parameters``; the ones not seen before are checked by default."""
+        parameters = list(parameters)
+        self.checked_parameters.update(n for n in parameters if n not in self.seen_parameters)
+        self.seen_parameters = set(parameters)
+
+    def set_parameter_checked(self, name, checked) :
+        if checked :
+            self.checked_parameters.add(name)
+        else :
+            self.checked_parameters.discard(name)
+
+    def checked_parameters_in_order(self, parameters) :
+        return [n for n in parameters if n in self.checked_parameters]

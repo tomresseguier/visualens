@@ -4,6 +4,8 @@ from astropy.table import Table
 
 from lenstronomy.LightModel.Profiles.sersic import SersicElliptic
 
+from ...utils.utils_LaTeX.catalog_to_latex import _format_value_with_uncertainty
+
 
 
 kwargs_name_to_model_name_dict = {
@@ -20,15 +22,6 @@ def _fmt(v):
         return str(int(v))
     return str(v).replace('_', r'\_')
 
-def _fmt_unc(self, val, lo, hi):
-    ref_unc = min(lo, hi)
-    if ref_unc <= 0:
-        return self._fmt(val)
-    mag = math.floor(math.log10(ref_unc))
-    decimals = max(0, 1 - mag)
-    fs = f'.{decimals}f'
-    return rf'${val:{fs}}^{{+{hi:{fs}}}}_{{-{lo:{fs}}}}$'
-
 def _hpd(samples, credible_level=0.6827):
     s = np.sort(samples)
     n = len(s)
@@ -39,6 +32,17 @@ def _hpd(samples, credible_level=0.6827):
     i_min = int(np.argmin(widths))
     return float(s[i_min]), float(s[i_min + n_in])
 
+def _order_columns(columns) :
+    ordered_columns = []
+    unrecognized_columns = []
+    for colname in ['x', 'y', 'q', 'phi', 'Ra', 'Rs', 'sigma0', 'r_arcsec', 'amp', 'm_UV', 'size', 'n_sersic'] :
+        if colname in columns :
+            ordered_columns.append(colname)
+    for colname in columns :
+        if colname not in ordered_columns :
+            unrecognized_columns.append(colname)
+    ordered_columns += unrecognized_columns
+    return ordered_columns
 
 def make_lm_table(lm_instance, kwargs_name_list=['kwargs_source', 'kwargs_source_ps'], columns=None) :
     params_all = []
@@ -49,7 +53,7 @@ def make_lm_table(lm_instance, kwargs_name_list=['kwargs_source', 'kwargs_source
                     continue
                 for param in kwargs.keys() :
                     params_all.append(param)
-    params_all = list(set(params_all))
+    params_all = np.unique(params_all).tolist() # Remove duplicates
 
     def _param_names(colname) :
         if colname=='x' :
@@ -103,7 +107,8 @@ def make_lm_table(lm_instance, kwargs_name_list=['kwargs_source', 'kwargs_source
                     params_to_include.append(param)
                 else :
                     print(f"Invalid column: {colname}")
-    params_to_include = list(set(params_to_include))
+
+    params_to_include = np.unique(params_to_include).tolist() # Remove duplicates if there's any
 
     def _standard_colname(param) :
         if param in ['center_x', 'ra_source'] :
@@ -111,14 +116,19 @@ def make_lm_table(lm_instance, kwargs_name_list=['kwargs_source', 'kwargs_source
         elif param in ['center_y', 'dec_source'] :
             return 'y'
         elif param in ['R_sersic', 'sigma'] and np.array([p in params_to_include for p in ['R_sersic', 'sigma']]).all() :
+            # returns 'size' only if there are multiple size parameters, otherwise keeps the specific parameter name
             return 'size'
         elif param in ['amp', 'source_amp'] :
             return 'amp'
         else :
             return param
 
-    standard_colnames = list(set([_standard_colname(param) for param in params_to_include]))
-
+    standard_colnames = [_standard_colname(param) for param in params_to_include]
+    standard_colnames = np.unique(standard_colnames).tolist()
+    if columns is None :
+        # Set default column order in case the user didn't specify the columns
+        standard_colnames = _order_columns(standard_colnames)
+    
     nlines = 0
     for kwargs_name2 in kwargs_name_list :
         nlines += len(lm_instance.world['kwargs'][kwargs_name2])
@@ -216,21 +226,14 @@ def table_to_LaTeX_str(table, columns=None, uncertainty='best', deluxetable=True
     def _format_uncertainty(val, upper, lower) :
         """Return a LaTeX math string for val with asymmetric uncertainties.
 
-        Uses \\pm when upper == lower at displayed precision; otherwise
-        super/subscript form.  Precision is driven by the smaller uncertainty.
+        Uncertainties are rounded to 1 significant figure and the value is
+        rounded to the same decimal place.  Uses \\pm when the rounded upper
+        and lower uncertainties are equal; otherwise super/subscript form.
+        Shared with ``catalog_to_latex``.
         """
-        ref_unc = min(abs(upper), abs(lower))
-        if ref_unc <= 0 :
+        if abs(upper) <= 0 and abs(lower) <= 0 :
             return f'${_fmt(val)}$'
-        mag = math.floor(math.log10(ref_unc))
-        decimals = max(0, 1 - mag)
-        fs = f'.{decimals}f'
-        val_str   = f'{val:{fs}}'
-        upper_str = f'{upper:{fs}}'
-        lower_str = f'{lower:{fs}}'
-        if upper_str == lower_str :
-            return rf'${val_str} \pm {upper_str}$'
-        return rf'${val_str}^{{+{upper_str}}}_{{-{lower_str}}}$'
+        return _format_value_with_uncertainty(val, abs(upper), abs(lower), blank_str='--')
 
     def _format_cell(row, col) :
         """Format a single table cell as a LaTeX string.

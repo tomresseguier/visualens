@@ -48,9 +48,9 @@ def match_cat2(cats, match_radius=0.5, fill_in_value=np.nan, return_match_idx=Fa
             catalogs.append(cat.copy())
     cat_receiver, cat_giver = catalogs
 
-    ra_dec_names = [('RA', 'DEC'), ('ra', 'dec')]
-    ra_dec_names_receiver = next(((ra, dec) for ra, dec in ra_dec_names if ra in cat_receiver.colnames), (None, None))
-    ra_dec_names_giver = next(((ra, dec) for ra, dec in ra_dec_names if ra in cat_giver.colnames), (None, None))
+    ra_dec_names = [('ra', 'dec'), ('RA', 'DEC'), ('RA', 'Dec')]
+    ra_dec_names_receiver = next(((ra, dec) for ra, dec in ra_dec_names if (ra in cat_receiver.colnames and dec in cat_receiver.colnames)), (None, None))
+    ra_dec_names_giver = next(((ra, dec) for ra, dec in ra_dec_names if (ra in cat_giver.colnames and dec in cat_giver.colnames)), (None, None))
 
     if not ra_dec_names_receiver[0] or not ra_dec_names_giver[0]:
         raise ValueError("RA/DEC columns not found in one of the catalogs.")

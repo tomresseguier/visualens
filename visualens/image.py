@@ -20,7 +20,6 @@ import pyqtgraph as pg
 from PyQt5.QtCore import Qt
 from astropy.table import Table
 
-from .catalog import Catalog
 from .source_extraction.source_extract import source_extract, source_extract_DIM
 from .utils.utils_fits.utils_fits_image import open_image, make_default_wcs, create_empty_image
 from .utils.utils_general.utils_general import derived_path, hst_wht_fits_path
@@ -120,6 +119,7 @@ class Image :
         if plot_image :
             self.plot_image()
         self.filters = None
+
 
     def _window_title(self) :
         lens_model = getattr(self.workspace, 'lens_model', None) if self.workspace is not None else None
@@ -287,6 +287,7 @@ class Image :
 
         print('Creating main window...')
         self.ImageView, self.QSplitter, self.QWidget, self.QMainWindow = self.create_QT_instances()
+        self.ROI = self.QWidget.current_ROI
         self.toggle_histogram_btn = self.ImageView.toggle_histogram_btn
         self.QMainWindow_list = [self.QMainWindow] + self.QMainWindow_list
         self.ImageView_list = [self.ImageView] + self.ImageView_list
@@ -545,42 +546,7 @@ class Image :
             if getattr(self, 'QMainWindow', None) is not None :
                 self.QMainWindow.setWindowTitle(os.path.basename(self.image_path))
         print('Done')
-        return out_path
-    
-    def make_photometry(self, cat) :
-        print("################")
-        print("Figuring out the photometry:")
-        print("Assuming instrument HST/ACS")
-        print("PHOTFLAM = " + str(self.header['PHOTFLAM']))
-        print("Pivot wavelength = " + str(self.header['PHOTPLAM']))
-        print("################")
-        flux_lambda = self.header['PHOTFLAM'] * cat['FLUX_ISO'] * u.erg/u.cm**2/u.s/u.AA #FLUX_AUTO, FLUX_ISO, FLUX_APER
-        magST = -2.5*np.log10(flux_lambda.value) - 21.1
-        pivot_wavelength = self.header['PHOTPLAM'] * u.AA
-        flux_nu = flux_lambda.to(u.erg/u.cm**2/u.s/u.Hz, u.spectral_density(pivot_wavelength))
-        magAB = -2.5*np.log10(flux_nu.value) - 48.6
-        if 'FILTER2' in self.header.keys() :
-            print("filter " + self.header['FILTER2'] + " found")
-            cat.add_column(magAB, name='magAB_' + self.header['FILTER2'])
-            cat.add_column(magST, name='magST_' + self.header['FILTER2'])
-        else :
-            cat.add_column(magAB, name='magAB')
-            cat.add_column(magST, name='magST')
-        return 'Magnitudes calculated'
-    
-    
-    def make_catalog(self, cat, color=[1., 1., 0], units=None, verbose=True) :
-        if self.ImageView is None :
-            self.plot_image()
-        #to_return = Catalog(cat, self.image_data, self.wcs, self.ImageView, QMainWindow=self.QMainWindow, image_path=self.image_path, 
-        #                            QWidget = self.QWidget, QSplitter=self.QSplitter, color=color, 
-        #                            mag_colnames=mag_colnames, mpl_fig=self.fig, mpl_ax=self.ax, 
-        #                            pix_deg_scale=self.pix_deg_scale, units=units)
-        to_return = Catalog(cat, self, color=color, units=units, verbose=verbose)
-        return to_return
-    
-    ###########################################################################
-    
+        return out_path    
     
     def world_to_image(self, ra, dec, unit='deg') :
         coord = SkyCoord(ra, dec, unit=unit)
@@ -634,7 +600,8 @@ class Image :
     def start_hand_select(self) :
         cat_dict = {'id': [], 'ra': [], 'dec': [], 'x': [], 'y': [], 'a': [], 'b': [], 'theta': []}
         cat = Table(cat_dict)
-        self.hand_made_cat = Catalog(cat, self, units='pixel')
+        from .catalog import Catalog # local import to avoid a circular import with catalog.py
+        self.hand_made_cat = Catalog(cat, Image=self, ellipticity_units='pixel', verbose=False)
         
         def mouse_clicked(evt):
             if evt.double():

@@ -121,7 +121,7 @@ def has_world_coordinates(cat) :
     return False
 
 
-def make_colnames_dict(catalog, use_default_names=True):
+def make_colnames_mapping_dict(catalog, use_default_names=True):
     """
     Extracts column names for positions and shape parameters from an Astropy table.
     Parameters:
@@ -133,13 +133,13 @@ def make_colnames_dict(catalog, use_default_names=True):
     """
     
     to_test_names_dict = {}
-    to_test_names_dict['ra'] = ['ra', 'ALPHA_J2000', 'X_WORLD'] #No need to add different upper/lower cases as str.lower() will be tested
-    to_test_names_dict['dec'] = ['dec', 'DELTA_J2000', 'Y_WORLD'] #No need to add different upper/lower cases as str.lower() will be tested
+    to_test_names_dict['ra'] = ['ALPHA_J2000', 'X_WORLD', 'ra'] #No need to add different upper/lower cases as str.lower() will be tested
+    to_test_names_dict['dec'] = ['DELTA_J2000', 'Y_WORLD', 'dec'] #No need to add different upper/lower cases as str.lower() will be tested
     #to_test_names_dict['x'] = ['X_IMAGE', 'x']
     #to_test_names_dict['y'] = ['Y_IMAGE', 'y']
-    to_test_names_dict['a'] = ['a', 'A_IMAGE']
-    to_test_names_dict['b'] = ['b', 'B_IMAGE']
-    to_test_names_dict['theta'] = ['angle', 'theta', 'THETA_IMAGE']
+    to_test_names_dict['a'] = ['A_IMAGE', 'a']
+    to_test_names_dict['b'] = ['B_IMAGE', 'b']
+    to_test_names_dict['theta'] = ['THETA_IMAGE', 'angle', 'theta']
     
     names_list = list(to_test_names_dict.keys())
     #names_list = ['ra', 'dec', 'x', 'y', 'a', 'b']
@@ -163,8 +163,8 @@ def make_colnames_dict(catalog, use_default_names=True):
                 names_dict_default[name] = catalog.colnames[col_idx]
     
     print('Columns found in catalog: \n' + str(names_dict))
-    yesno = 'y' if use_default_names else input('Columns to be used: \n' + str(names_dict_default) + \
-                                                '\nKeep these names? (if no, user prompted to select other columns) [y][n]')
+    yesno = 'y' if use_default_names else input(f"Columns to be used: \n{names_dict_default} \n\
+                                                  Keep these names? (if no, user prompted to select other columns) [Y][n]")
     if yesno == 'n' :
         for name in names_list :
             if len(names_dict[name]) > 1 :
@@ -242,5 +242,41 @@ def extract_line(point1, point2, image_array) :
             current_y += sy
 
     return [distances, pixel_values]
+
+
+
+
+
+
+
+import ctypes
+import sys
+from contextlib import contextmanager
+
+# Cross-platform helper to flush C-level stdio buffers
+try:
+    _libc = ctypes.CDLL(None)
+except TypeError:
+    _libc = ctypes.cdll.msvcrt  # Windows fallback
+
+
+@contextmanager
+def suppress_c_output(suppress_stderr=False):
+    sys.stdout.flush()
+    _libc.fflush(None)
+
+    fds = [1, 2] if suppress_stderr else [1]
+    saved_fds = [os.dup(fd) for fd in fds]
+
+    try:
+        with open(os.devnull, "w") as devnull:
+            for fd in fds:
+                os.dup2(devnull.fileno(), fd)
+            yield
+    finally:
+        _libc.fflush(None)
+        for fd, saved_fd in zip(fds, saved_fds):
+            os.dup2(saved_fd, fd)
+            os.close(saved_fd)
 
 

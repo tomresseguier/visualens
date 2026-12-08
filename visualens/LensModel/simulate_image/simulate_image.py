@@ -45,7 +45,7 @@ _DEFAULT_LENSING_COLUMNS = [
 
 
 class image_simulator :
-    def __init__(self, image, lens_model, which_filter=None, throttle_mode=0, use_linear_solver=False, dpl_resolution=200) :
+    def __init__(self, image, lens_model, which_filter=None, use_linear_solver=False, dpl_resolution=200, verbose=True) :
         self.image = image
         self.lensmodel = lens_model
         self._DEFAULT_LENSING_COLUMNS = _DEFAULT_LENSING_COLUMNS
@@ -54,6 +54,7 @@ class image_simulator :
         #self.image.ImageView.addItem(ROI)
         self.models=None
         self.use_linear_solver = use_linear_solver
+        self.verbose = verbose
         
         if not hasattr(self, 'previous_state_current_ROI') :
             self.previous_state_current_ROI = None
@@ -95,34 +96,26 @@ class image_simulator :
         self._SquareOfInterest_side_arcsec = self._square_size_arcsec
         self._SquareOfInterest_xr_bottomleft = xr_center - self._square_size_arcsec / 2
         self._SquareOfInterest_yr_bottomleft = yr_center - self._square_size_arcsec / 2
-        new_field = [self._SquareOfInterest_xr_bottomleft, self._SquareOfInterest_xr_bottomleft + self._square_size_arcsec, 
+        square_field = [self._SquareOfInterest_xr_bottomleft, self._SquareOfInterest_xr_bottomleft + self._square_size_arcsec, 
                      self._SquareOfInterest_yr_bottomleft, self._SquareOfInterest_yr_bottomleft + self._square_size_arcsec]
         
         ######### Set Lenstool field corresponding to ROI's position and calculate the local displacement map #########
         if lens_model.lt is not None :
             self._initial_field = lens_model.lt.get_field([])
-            lens_model.lt.set_field(new_field)
-            if self.previous_state_current_ROI is None or self.previous_state_current_ROI != self.ROI.getState() or lens_model.dpl_maps[lens_model.z_source][0].shape[0] != dpl_resolution :
-                lens_model.compute_lt_dpl(npix=dpl_resolution)
-                lens_model.compute_lt_convergence(npix=dpl_resolution)
-        else :
-            if lens_model.z_source not in lens_model.dpl_maps :
-                raise KeyError('Displacement maps for redshift {} have not been calculated yet.'.format(lens_model.z_source))
-            else :
-                print('Lenstool instance not initialized. Using saved displacement maps instead. \
-                      Careful: saved maps only cover the area you selected if you previously computed them for this specific area!')
-        
+            #if self.previous_state_current_ROI is None or self.previous_state_current_ROI != self.ROI.getState() or lens_model.alpha_ROI[0].shape[0] != dpl_resolution :
+            lens_model._get_maps_zinf(field=square_field)
+
         #-------------- Lens model Lenstronomy definitions --------------#
         
-        deltaPix = abs( lens_model.dpl_maps[lens_model.z_source][2].wcs.cdelt[0]*3600 )
+        deltaPix = abs( lens_model._maps_wcs_ROI.wcs.cdelt[0]*3600 )
         x_grid_interp, y_grid_interp = util.make_grid(dpl_resolution, deltaPix)
         x_axes, y_axes = util.get_axes(x_grid_interp, y_grid_interp)
         
         self.LensModel_kwargs = [{'grid_interp_x': x_axes,
                                   'grid_interp_y': y_axes,
-                                  'f_': lens_model.convergence_maps[lens_model.z_source][0],
-                                  'f_x': lens_model.dpl_maps[lens_model.z_source][0],
-                                  'f_y': lens_model.dpl_maps[lens_model.z_source][1]}]
+                                  'f_': lens_model.kappa_ROI,
+                                  'f_x': lens_model.alpha_ROI[0],
+                                  'f_y': lens_model.alpha_ROI[1]}]
         # Preserved for ``make_lm_dict`` / ``_assemble_lens_model_kwargs``: INTERPOL dict only,
         # so ellipse ROIs on the image plane can append ``PJAFFE_ELLIPSE_POTENTIAL_Q_PHI`` components.
         self.LensModel_base_kwargs = copy.deepcopy(self.LensModel_kwargs[0])
@@ -138,7 +131,7 @@ class image_simulator :
         #-------------- Qt graphics definitions --------------#
         
         #This version of the code tends to freeze unfortunately
-        self.source_plane_widget = DragPlotWidget_special(ROI_param_dict=get_ROI_param_dict_light_model(), slider_init_dict=get_ROI_slider_init_dict_light_model(), throttle_mode=throttle_mode)
+        self.source_plane_widget = DragPlotWidget_special(ROI_param_dict=get_ROI_param_dict_light_model(), slider_init_dict=get_ROI_slider_init_dict_light_model())
         self.source_plane_widget.setTitle('Source plane')
         #source_plane_widget.setAspectLocked(lock=True, ratio=1)
         
@@ -161,12 +154,12 @@ class image_simulator :
         self.source_center_coordinates = self.LensModel.ray_shooting(0, 0, self.LensModel_kwargs)
         
         if lens_model.lt is not None and (self.previous_state_current_ROI is None or self.previous_state_current_ROI != self.ROI.getState()) :
-            lens_model.compute_lt_curve()
-        lens_model.plot_lt_curve(color=[0, 255, 0], which='caustic') #to create self.lt_curve_coords_image_sorted
+            lens_model.compute_curves()
+        lens_model.plot_curves(color=[0, 255, 0], which='caustic') #to create self._curve_coords_image_sorted
         
         self.caustic_plot = pg.PlotDataItem()
         self.caustic_plot.setPen( color=[0,255,0,255], width=4.0001 )
-        #coords = break_curves(lens_model.lt_caustic_coords_relative, distance_threshold=8.*image.pix_deg_scale*3600) #sort_points(self.lt_caustic_coords_relative, distance_threshold=1.0, angle_threshold=np.pi)
+        #coords = break_curves(lens_model._caustic_coords_relative, distance_threshold=8.*image.pix_deg_scale*3600) #sort_points(self._caustic_coords_relative, distance_threshold=1.0, angle_threshold=np.pi)
         #x = coords[0] - xr_center - self.source_center_coordinates[0]
         #y = coords[1] - yr_center - self.source_center_coordinates[1]
 
@@ -174,7 +167,7 @@ class image_simulator :
         self.source_plane_widget.setXRange(-3, 3)
         self.source_plane_widget.setYRange(-3, 3)
         
-        self._lt_curve_coords_relative_broken = break_curves(lens_model.lt_curve_coords_relative, distance_threshold=8.*image.pix_deg_scale*3600) #sort_points(self.lt_curve_coords_relative, distance_threshold=1.0, angle_threshold=np.pi)
+        self._lt_critical_coords_relative_broken = break_curves(lens_model._critical_coords_relative, distance_threshold=8.*image.pix_deg_scale*3600) #sort_points(self._critical_coords_relative, distance_threshold=1.0, angle_threshold=np.pi)
         
         self.filter_source = SourceFilter(self)
         self.source_plane_widget.installEventFilter(self.filter_source)
@@ -289,7 +282,7 @@ class image_simulator :
         self.image_plane_observed = pg.ImageView()
         self.image_plane_simulated = pg.ImageView()
         self.image_plane_residual = pg.ImageView()
-        self.image_plane_rgb = DragImagePlotWidget_special(ROI_param_dict=get_ROI_param_dict_lens_model(), slider_init_dict=get_ROI_slider_init_dict_lens_model(), size_sliders_scaling=image.pix_deg_scale*3600, throttle_mode=throttle_mode)
+        self.image_plane_rgb = DragImagePlotWidget_special(ROI_param_dict=get_ROI_param_dict_lens_model(), slider_init_dict=get_ROI_slider_init_dict_lens_model(), size_sliders_scaling=image.pix_deg_scale*3600)
         self.image_plane_plot = self.image_plane_simulated  # backward compatibility
 
         sim0 = np.zeros_like(self.image_data)
@@ -314,8 +307,8 @@ class image_simulator :
             XR.append(xr)
             YR.append(yr)
 
-        #x_cc = (self._lt_curve_coords_relative_broken[0] - self._SquareOfInterest_xr_bottomleft) / (image.pix_deg_scale * 3600)
-        #y_cc = self.image_data.shape[0] - (self._lt_curve_coords_relative_broken[1] - self._SquareOfInterest_yr_bottomleft) / (image.pix_deg_scale * 3600)
+        #x_cc = (self._lt_critical_coords_relative_broken[0] - self._SquareOfInterest_xr_bottomleft) / (image.pix_deg_scale * 3600)
+        #y_cc = self.image_data.shape[0] - (self._lt_critical_coords_relative_broken[1] - self._SquareOfInterest_yr_bottomleft) / (image.pix_deg_scale * 3600)
         #xr_crit, yr_crit = world_to_relative(ra_crit, dec_crit, self.center_world)
         pen_cc = pg.mkPen(color=[255, 0, 255, 255], width=4.0001)
         self.critical_curve_plots = []
@@ -435,10 +428,10 @@ class image_simulator :
     def relative_to_world(self, x, y) :
         return relative_to_world(x, y, self.center_world)
     
-    def simulate(self, N_sigma=40., verbose=True) :
+    def simulate(self, N_sigma=40., verbose=None) :
         self.lm_dict_opt = make_lm_dict_opt(self, N_sigma=N_sigma)
         self.lm_current = lenstronomy_model(self.lm_dict_opt, self)
-        simulate(self, verbose=verbose)
+        simulate(self, verbose=self.verbose if verbose is None else verbose)
     
     def optimize(self, N_sigma=40., fitting_kwargs_list=None, lm_dict_opt=None) :
         fitting_kwargs_list = getattr(self, 'fitting_kwargs_list', None) if fitting_kwargs_list is None else fitting_kwargs_list
@@ -455,11 +448,11 @@ class image_simulator :
     #    self.model_local = format_lm_local(self.models, self.result_kwargs)
     #    self.source_model.save( path=os.path.join(self.lensmodel.model_dir, "lenstronomy_model.pkl") )
         
-    def load(self, path=None) :
-        if path is None :
+    def load(self, path_or_lm_dict=None) :
+        if path_or_lm_dict is None :
             self.lm_imported = lenstronomy_model( os.path.join(self.lensmodel.model_dir, "lenstronomy_model.pkl"), self )
         else :
-            self.lm_imported = lenstronomy_model( path, self )
+            self.lm_imported = lenstronomy_model( path_or_lm_dict, self )
         
         #self.imported_models = copy.deepcopy(self.models)
         #self.imported_models = {'lens_model_list': self.LensModel_list}
@@ -521,9 +514,9 @@ class image_simulator :
                     break
             if z_colname is not None :
                 if np.unique(cat[z_colname]).shape[0] > 1 or np.unique(cat[z_colname])[0] != self.z_source :
-                    print('Warning: catalog contains sources at multiple redshifts different from current source plane redshift. Lensing quantities will be calculated for sources at redshift ' + str(self.z_source) + '.')
+                    self._vprint('Warning: catalog contains sources at multiple redshifts different from current source plane redshift. Lensing quantities will be calculated for sources at redshift ' + str(self.z_source) + '.')
             else :
-                print('Calculating lensing quantities for sources at redshift ' + str(self.z_source) + '.')
+                self._vprint('Calculating lensing quantities for sources at redshift ' + str(self.z_source) + '.')
                 
             for i in tqdm(range(len(cat)), disable=disable_tqdm) :
                 ra, dec = cat['ra'][i], cat['dec'][i]
@@ -571,7 +564,10 @@ class image_simulator :
                 else :
                     cat.add_column(columns_to_add[i], name=name)
 
-    def make_samples_dict(self, nsamples, recompute=False, start_sample_index=None, stop_sample_index=None) :
+    def make_samples_dict(self, nsamples, cat=None, recompute=False, start_sample_index=None, stop_sample_index=None) :
+        if cat is None :
+            cat = self.lensmodel.mult.cat
+        
         lensing_columns = self._DEFAULT_LENSING_COLUMNS
         if start_sample_index is None :
             start_sample_index = 0
@@ -584,7 +580,11 @@ class image_simulator :
             os.makedirs(self.samples_dir)
 
         samples_dict_path = os.path.join(self.samples_dir, 'samples_dict_' + str(nsamples) + '.pkl')
-        im_ids = self.lensmodel.mult.cat['id']
+
+        if 'id' in cat.colnames :
+            im_ids = cat['id']
+        else :
+            im_ids = np.arange(len(cat))
 
         self.samples_dict = _load_or_init_samples_dict(
             samples_dict_path,
@@ -610,8 +610,8 @@ class image_simulator :
             #self.clear()
             #self.lm_imported.send_to_imsim(step='MCMC', sample_index=i)
             #self.simulate(verbose=False)
-            self.add_lensing_columns(cat=self.lensmodel.mult.cat, overwrite=True, disable_tqdm=True)
-            for im in self.lensmodel.mult.cat :
+            self.add_lensing_columns(cat=cat, overwrite=True, disable_tqdm=True)
+            for im in cat :
                 for col in lensing_columns :
                     self.samples_dict[im['id']][col][i] = im[col]
 
@@ -624,7 +624,10 @@ class image_simulator :
                                                                  lensing_columns,
                                                                  im_ids)
 
-    def compute_uncertainties(self, nsamples=None, recompute=False, start_sample_index=None, stop_sample_index=None) :
+    def compute_uncertainties(self, cat=None, nsamples=None, recompute=False, start_sample_index=None, stop_sample_index=None) :
+        if cat is None :
+            cat = self.lensmodel.mult.cat
+
         if nsamples is None :
             nsamples_list = []
             for i, kwargs_lens_sampled in enumerate(self.lm_imported.local['kwargs_MCMC']['kwargs_lens']) :
@@ -633,32 +636,32 @@ class image_simulator :
             nsamples = np.min(nsamples_list)
             print(str(nsamples) + ' full samples found in imported lenstronomy model.')
 
-        self.make_samples_dict(nsamples, recompute=recompute, start_sample_index=start_sample_index, stop_sample_index=stop_sample_index)
+        self.make_samples_dict(nsamples, cat=cat, recompute=recompute, start_sample_index=start_sample_index, stop_sample_index=stop_sample_index)
         
         for col in self._DEFAULT_LENSING_COLUMNS :
-            col_16_percentile = np.full(len(self.lensmodel.mult.cat), np.nan)
-            col_84_percentile = np.full(len(self.lensmodel.mult.cat), np.nan)
-            col_50_percentile = np.full(len(self.lensmodel.mult.cat), np.nan)
+            col_16_percentile = np.full(len(cat), np.nan)
+            col_84_percentile = np.full(len(cat), np.nan)
+            col_50_percentile = np.full(len(cat), np.nan)
 
             name = f'{col}_16_percentile'
-            if name in self.lensmodel.mult.cat.colnames :
-                self.lensmodel.mult.cat.replace_column(name, col_16_percentile)
+            if name in cat.colnames :
+                cat.replace_column(name, col_16_percentile)
             else :
-                self.lensmodel.mult.cat.add_column(col_16_percentile, name=name)
+                cat.add_column(col_16_percentile, name=name)
 
             name = f'{col}_84_percentile'
-            if name in self.lensmodel.mult.cat.colnames :
-                self.lensmodel.mult.cat.replace_column(name, col_84_percentile)
+            if name in cat.colnames :
+                cat.replace_column(name, col_84_percentile)
             else :
-                self.lensmodel.mult.cat.add_column(col_84_percentile, name=name)
+                cat.add_column(col_84_percentile, name=name)
 
             name = f'{col}_50_percentile'
-            if name in self.lensmodel.mult.cat.colnames :
-                self.lensmodel.mult.cat.replace_column(name, col_50_percentile)
+            if name in cat.colnames :
+                cat.replace_column(name, col_50_percentile)
             else :
-                self.lensmodel.mult.cat.add_column(col_50_percentile, name=name)
+                cat.add_column(col_50_percentile, name=name)
 
-            for im in self.lensmodel.mult.cat :
+            for im in cat :
                 im[f'{col}_16_percentile'] = np.percentile(self.samples_dict[im['id']][col], 16)
                 im[f'{col}_84_percentile'] = np.percentile(self.samples_dict[im['id']][col], 84)
                 im[f'{col}_50_percentile'] = np.percentile(self.samples_dict[im['id']][col], 50)
@@ -672,6 +675,18 @@ class image_simulator :
             fig, ax = plt.subplots()
             ax.imshow(self.magnification_map, origin='lower')
         return self.magnification_map
+    
+    def _vprint(self, *args, **kwargs) :
+        if self.verbose :
+            print(*args, **kwargs)
+    
+    def _update_macro_lens_model(self) :
+        self.LensModel_kwargs[0]['f_'] = self.lensmodel.kappa_ROI
+        self.LensModel_kwargs[0]['f_x'] = self.lensmodel.alpha_ROI[0]
+        self.LensModel_kwargs[0]['f_y'] = self.lensmodel.alpha_ROI[1]
+        self.LensModel = LensModel(lens_model_list=self.LensModel_list, z_lens=self.lensmodel.z_lens, z_source=self.z_source)
+        self.simulate(verbose=False)
+
 
 
 

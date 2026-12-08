@@ -3,9 +3,9 @@ import numpy as np
 
 
 
-def catalog_to_latex(cat_instance, columns=[], file_path=None, use_best_fit_value=False, deluxetable=True, blank_str='...') :
+def catalog_to_latex(cat, columns=[], file_path=None, use_best_fit_value=False, deluxetable=True, blank_str='...') :
     if len(columns)==0 :
-        columns = list(cat_instance.cat.colnames)
+        columns = list(cat.colnames)
     
     # Detect triplets/quadruplets involving _16/_50/_84_percentile columns and fold
     # them into a single column with asymmetric uncertainties as super/subscript.
@@ -107,17 +107,11 @@ def catalog_to_latex(cat_instance, columns=[], file_path=None, use_best_fit_valu
         uncertainties are equal at the displayed precision; otherwise uses
         super/subscript asymmetric form.
         """
-        upper_str = f"{upper:.3g}"
-        lower_str = f"{lower:.3g}"
-        if upper_str == "0" and lower_str == "0" :
-            return f"${val:.3g}$"
-        if upper_str == lower_str :
-            return f"${val:.3g} \\pm {upper_str}$"
-        return f"${val:.3g}^{{+{upper_str}}}_{{-{lower_str}}}$"
+        return _format_value_with_uncertainty(val, upper, lower, blank_str=blank_str)
 
     def _build_data_rows() :
         rows = ""
-        for src in cat_instance.cat :
+        for src in cat :
             for col in display_columns :
                 if merge_z and col == 'z_in' :
                     z_in_val = src['z_in']
@@ -142,7 +136,7 @@ def catalog_to_latex(cat_instance, columns=[], file_path=None, use_best_fit_valu
                 elif type(src[col]) in [np.str_, str] :
                     to_parse = src[col]
                 elif col in ['ra', 'dec'] :
-                    to_parse = f"{src[col]:#.8g}"
+                    to_parse = f"{src[col]:#.9g}"
                 else :
                     to_parse = f"{src[col]:.3g}"
                 if 'np.nan' in to_parse :
@@ -190,14 +184,12 @@ def catalog_to_latex(cat_instance, columns=[], file_path=None, use_best_fit_valu
                       "\\end{tabular}\n"
                       "\\tablecomments{}\n"
                       "\\end{table}")
-    cat_instance._vprint(table_str)
+    print(table_str)
     
-    if file_path is None and cat_instance.path is not None :
-        file_path = os.path.join(os.path.dirname(cat_instance.path), 'catalog_latex_table.txt')
     if file_path is not None :
         with open(file_path, 'w') as f :
             f.write(table_str)
-        cat_instance._vprint('LaTeX table saved at ' + file_path)
+        print('LaTeX table saved at ' + file_path)
     return table_str
     
 
@@ -236,7 +228,43 @@ def _fmt_decimal(value_str: str, n_dec: int) -> str:
     rounded = Decimal(value_str).quantize(quant, rounding=ROUND_HALF_UP)
     if rounded == 0:
         rounded = abs(rounded)  # avoid "-0"
-    return str(rounded)
+    return format(rounded, 'f')
+
+
+def _format_value_with_uncertainty(val, upper, lower, blank_str='...') -> str:
+    """Format a value with its upper/lower uncertainties as a LaTeX math string.
+
+    Same rules as ``reformat_latex_uncertainties`` but applied directly to the
+    full-precision numbers (no intermediate rounding):
+      - uncertainties are rounded to 1 significant figure,
+      - the central value is rounded to the same decimal place,
+      - ``v \\pm u`` is used when the rounded upper/lower uncertainties match,
+        otherwise ``v^{+u}_{-l}``,
+      - if both uncertainties are zero the bare value is shown (3 sig. figs.).
+    """
+    val, upper, lower = float(val), float(upper), float(lower)
+    if not math.isfinite(val) :
+        return blank_str
+    # Non-finite uncertainties: nothing meaningful to show beyond the value.
+    if not (math.isfinite(upper) and math.isfinite(lower)) :
+        return f"${val:.3g}$"
+    # Guard against tiny negative uncertainties from numerical noise.
+    upper, lower = max(upper, 0.0), max(lower, 0.0)
+    if upper == 0 and lower == 0 :
+        return f"${val:.3g}$"
+
+    up_rounded, up_dec = _round_unc_1sig(repr(upper))
+    lo_rounded, lo_dec = _round_unc_1sig(repr(lower))
+    n_dec = max(up_dec, lo_dec)
+    quant = Decimal('1') if n_dec == 0 else Decimal('0.' + '0' * n_dec)
+
+    val_fmt = _fmt_decimal(repr(val), n_dec)
+    up_fmt  = format(up_rounded.quantize(quant), 'f')
+    lo_fmt  = format(lo_rounded.quantize(quant), 'f')
+
+    if up_fmt == lo_fmt :
+        return f"${val_fmt} \\pm {up_fmt}$"
+    return f"${val_fmt}^{{+{up_fmt}}}_{{-{lo_fmt}}}$"
 
 
 def reformat_latex_uncertainties(table_str: str) -> str:

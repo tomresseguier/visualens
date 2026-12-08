@@ -138,7 +138,7 @@ class SelectableScatter(DragPlotWidget) :
 class SelectSources() : #pg.PlotWidget()
     def __init__(self, cat_instance, selection_color=[1, 0, 0]) :
         self.cat_instance = cat_instance
-        self.selection_ROI = cat_instance.image.QWidget.current_ROI
+        self.selection_ROI = cat_instance.Image.QWidget.current_ROI
         self.selection_mask_temp = np.full(len(self.cat_instance.cat), False)
         self.selection_ROI.sigRegionChangeFinished.connect(self.selection_ROI_changed)
         self.selection_scatter = None
@@ -146,7 +146,7 @@ class SelectSources() : #pg.PlotWidget()
         self.selection_color = make_full_color(selection_color)
         self.confirm_selection_filter = SelectSources_KeyPressFilter(self)
         #self.QMainWindow = window
-        cat_instance.image.QMainWindow.installEventFilter(self.confirm_selection_filter)
+        cat_instance.Image.QMainWindow.installEventFilter(self.confirm_selection_filter)
         self.make_selection()
         
         
@@ -155,7 +155,7 @@ class SelectSources() : #pg.PlotWidget()
     
         
     def make_selection(self) :
-        size_y = self.cat_instance.image.ImageView.image.shape[0]
+        size_y = self.cat_instance.Image.ImageView.image.shape[0]
         
         x = self.cat_instance.cat['x']
         y = size_y - self.cat_instance.cat['y']
@@ -193,7 +193,7 @@ class SelectSources_KeyPressFilter(QObject) :
         self.selection_ROI = SelectSources_instance.selection_ROI
         self.selection_mask = SelectSources_instance.cat_instance.selection_mask
         self.selection_mask_temp = SelectSources_instance.selection_mask_temp
-        self.ImageView = SelectSources_instance.cat_instance.image.ImageView
+        self.ImageView = SelectSources_instance.cat_instance.Image.ImageView
         self.qtItems = SelectSources_instance.cat_instance.qtItems
         #self.initial_color = SelectSources_instance.initial_color
         self.selection_regions = SelectSources_instance.cat_instance.selection_regions

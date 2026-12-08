@@ -5,6 +5,7 @@ import pyqtgraph as pg
 from astropy.table import Table
 from PyQt5.QtCore import QRectF
 
+from ...catalog import Catalog
 from .utils_multiple_images import import_multiple_images
 from ...utils.utils_astro.utils_general import relative_to_world
 from ...utils.utils_general.utils_general import find_close_coord
@@ -25,25 +26,25 @@ def get_lenstool_file_path(model_dir, name) :
         return path_list[0]
 
 
-def import_sources(self, predicted_sources_path, image, AttrName='source', units='pixel') :
+def import_sources(self, predicted_sources_path) :
     with open(predicted_sources_path) as file :
         source_lines = file.readlines()[1:]
     sources = Table(names=['id','ra','dec','a','b','theta','z','mag'], dtype=['str', *['float',]*7])
     for line in source_lines :
         sources.add_row(line.split())
     sources['ra'], sources['dec'] = self.relative_to_world(sources['ra'], sources['dec'])
-    self.source = image.make_catalog(sources, color=[1.,0.5,0.], units='arcsec', verbose=self.verbose)
+    self.sources = Catalog(sources, Image=self.Image, color=[1.,0.5,0.], ellipticity_units='arcsec', workspace=self.workspace, verbose=self.verbose)
 
 
 def export_thumbnails(self, group_images=True, square_thumbnails=True, square_size=150, margin=50, distance=200, export_dir=None, boost=True, make_broad_view=True, broad_view_params=None) :
-    export_dir = os.path.join(os.path.dirname(self.image.image_path), 'mult_thumbnails') if export_dir is None else os.path.abspath(os.path.join(export_dir, 'mult_thumbnails'))
+    export_dir = os.path.join(os.path.dirname(self.Image.image_path), 'mult_thumbnails') if export_dir is None else os.path.abspath(os.path.join(export_dir, 'mult_thumbnails'))
     if os.path.isdir( os.path.dirname( os.path.dirname(export_dir) ) ) and not os.path.isdir( os.path.dirname(export_dir) ) :
         os.mkdir(os.path.dirname(export_dir))
     if not os.path.isdir(export_dir) :
         os.mkdir(export_dir)
     
-    if not self.image.boosted and boost :
-        self.image.boost()
+    if not self.Image.boosted and boost :
+        self.Image.boost()
     
     if group_images :
         group_list = find_close_coord(self.cat[self.mask()], distance)
@@ -61,9 +62,9 @@ def export_thumbnails(self, group_images=True, square_thumbnails=True, square_si
         half_side = square_size // 2
         
         x_min = round( max( min( np.min(x_array) - margin, x_pix - half_side ), 0) )
-        x_max = round( min( max( np.max(x_array) + margin, x_pix + half_side ), self.image.image_data.shape[1]) )
+        x_max = round( min( max( np.max(x_array) + margin, x_pix + half_side ), self.Image.image_data.shape[1]) )
         y_min = round( max( min( np.min(y_array) - margin, y_pix - half_side ), 0) )
-        y_max = round( min( max( np.max(y_array) + margin, y_pix + half_side ), self.image.image_data.shape[0]) )
+        y_max = round( min( max( np.max(y_array) + margin, y_pix + half_side ), self.Image.image_data.shape[0]) )
         
         #if square_thumbnails :
         x_side_size = x_max - x_min
@@ -77,13 +78,13 @@ def export_thumbnails(self, group_images=True, square_thumbnails=True, square_si
             y_min = y_pix - demi_taille_unique
             y_max = y_pix + demi_taille_unique
         
-        zoom_rect = QRectF(x_min, self.image.image_data.shape[0] - y_max, demi_taille_unique*2, demi_taille_unique*2)
-        self.image.ImageView.getView().setRange(zoom_rect)        
+        zoom_rect = QRectF(x_min, self.Image.image_data.shape[0] - y_max, demi_taille_unique*2, demi_taille_unique*2)
+        self.Image.ImageView.getView().setRange(zoom_rect)        
         
         
         thumbnail_path = os.path.join( export_dir, 'mult_' + group[0] + '.png' )
         print('Creating ' + thumbnail_path)
-        exporter = pg.exporters.ImageExporter(self.image.ImageView.view)
+        exporter = pg.exporters.ImageExporter(self.Image.ImageView.view)
         exporter.export(thumbnail_path)
         print('Done')
         
@@ -93,31 +94,31 @@ def export_thumbnails(self, group_images=True, square_thumbnails=True, square_si
         # broad_view_params = [ [x_min, x_max], [y_min, y_max] ]
         if broad_view_params is not None :
             x = broad_view_params[0][0]
-            y = self.image.image_data.shape[0] - broad_view_params[1][1]
+            y = self.Image.image_data.shape[0] - broad_view_params[1][1]
             x_width = broad_view_params[0][1]-broad_view_params[0][0]
             y_width = broad_view_params[1][1]-broad_view_params[1][0]
             zoom_rect = QRectF(x, y, x_width, y_width)
         else :
-            zoom_rect = QRectF(0, 0, self.image.image_data.shape[1], self.image.image_data.shape[0])
-        self.image.ImageView.getView().setRange(zoom_rect)        
+            zoom_rect = QRectF(0, 0, self.Image.image_data.shape[1], self.Image.image_data.shape[0])
+        self.Image.ImageView.getView().setRange(zoom_rect)        
         
         broadview_filename = 'broadview'
         for name in self.which :
             broadview_filename += '_' + name
         broadview_path = os.path.join( export_dir, broadview_filename + '.png' )
         print('Creating ' + broadview_path)
-        exporter = pg.exporters.ImageExporter(self.image.ImageView.view)
+        exporter = pg.exporters.ImageExporter(self.Image.ImageView.view)
         exporter.export(broadview_path)
         print('Done')
     ##############################
 
 
 class curves :
-    def __init__(self, curves_dir, LensModel, image, which_critcaus='critical', join=False, size=2) :
+    def __init__(self, curves_dir, LensModel, Image, which_critcaus='critical', join=False, size=2) :
         self.dir = curves_dir
         self.paths = glob.glob(os.path.join(curves_dir, "*.dat"))
         self.LensModel = LensModel
-        self.image = image
+        self.Image = Image
         self.size = size
         
         self.qtItems = {}
@@ -141,9 +142,9 @@ class curves :
                     delta_ra = np.array( [ float( lines[i].split()[1] ) for i in range(len(lines)) ] )
                     delta_dec = np.array( [ float( lines[i].split()[2] ) for i in range(len(lines)) ] )
                     ra, dec = relative_to_world(delta_ra, delta_dec, (ra_ref, dec_ref))
-                    x, y = image.world_to_image(ra, dec)
+                    x, y = Image.world_to_image(ra, dec)
                     
-                    y = image.image_data.shape[0] - y
+                    y = Image.image_data.shape[0] - y
                     
                     shorten_indices = np.linspace(0, len(x) - 1, 10000, dtype=int)
                     x = x[shorten_indices]
@@ -156,9 +157,9 @@ class curves :
                     delta_ra = np.array( [ float( lines[i].split()[3] ) for i in range(len(lines)) ] )
                     delta_dec = np.array( [ float( lines[i].split()[4] ) for i in range(len(lines)) ] )
                     ra, dec = relative_to_world(delta_ra, delta_dec, (ra_ref, dec_ref))
-                    x, y = image.world_to_image(ra, dec)
+                    x, y = Image.world_to_image(ra, dec)
                     
-                    y = image.image_data.shape[0] - y
+                    y = Image.image_data.shape[0] - y
                     
                     shorten_indices = np.linspace(0, len(x) - 1, 10000, dtype=int)
                     x = x[shorten_indices]
@@ -179,12 +180,12 @@ class curves :
             
             scatter = pg.ScatterPlotItem(x, y, pen=None, brush=pg.mkBrush(color), size=self.size)
             self.qtItems[name] = scatter
-            self.image.ImageView.addItem(scatter)
+            self.Image.ImageView.addItem(scatter)
             
     def clear(self) :
         for name, qtItem in self.qtItems.items() :
             if qtItem is not None :
-                self.image.ImageView.removeItem(qtItem)
+                self.Image.ImageView.removeItem(qtItem)
                 self.qtItems[name] = None
 
 
@@ -195,22 +196,22 @@ def import_lenstool_files(self) :
         if len(arclets_path_list)==1 :
             arclets_path = arclets_path_list[0]
             print(f"{os.path.basename(arclets_path)} found and used as arclets.")
-            import_multiple_images(self, arclets_path, self.image, AttrName='arclets', units='pixel')
+            import_multiple_images(self, arclets_path, AttrName='arclets', ellipticity_units='pixel')
                 
     if self.images is None :
         predicted_images_path = os.path.join(self.model_dir, 'image.dat')
         if os.path.isfile(predicted_images_path) :
-            import_multiple_images(self, predicted_images_path, self.image, AttrName='images', units='pixel')
-            import_multiple_images(self, predicted_images_path, self.image, AttrName='images_filtered', units='pixel')
+            import_multiple_images(self, predicted_images_path, AttrName='images', ellipticity_units='pixel')
+            import_multiple_images(self, predicted_images_path, AttrName='images_filtered', ellipticity_units='pixel')
             self.filter_image()
     
     if self.curves is None :
         curves_dir = os.path.join(self.model_dir, 'curves')
         if os.path.isdir(curves_dir) :
-            self.curves = curves(curves_dir, self, self.image, which_critcaus='critical', join=False, size=2)
+            self.curves = curves(curves_dir, self, self.Image, which_critcaus='critical', join=False, size=2)
     
-    if self.source is None and self.reference is not None :
+    if self.sources is None and self.reference is not None :
         predicted_sources_path = os.path.join(self.model_dir, 'source.dat')
         if os.path.isfile(predicted_sources_path) :
-            import_sources(self, predicted_sources_path, self.image, AttrName='source', units='pixel')
+            import_sources(self, predicted_sources_path)
 

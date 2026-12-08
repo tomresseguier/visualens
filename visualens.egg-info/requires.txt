@@ -1,6 +1,6 @@
 numpy<3,>=1.21
 scipy<2,>=1.7
-astropy<9,>=5.0
+astropy<9,>=8.0
 pandas<4,>=1.4
 matplotlib<4,>=3.5
 PyQt5<6,>=5.15

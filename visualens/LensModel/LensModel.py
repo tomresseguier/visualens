@@ -18,6 +18,7 @@ import pyqtgraph as pg
 import pyqtgraph.exporters
 from PyQt5.QtCore import Qt
 import pickle
+import hashlib
 try:
     import lenstool
     _HAS_LENSTOOL = True
@@ -31,6 +32,7 @@ except ImportError :
         stacklevel=2)
 
 ###############################################################################
+from ..catalog import Catalog
 from ..utils.utils_astro.utils_general import world_to_relative, relative_to_world
 from ..utils.utils_astro.utils_WCS import get_ImageItem_projected_onto_reference
 from ..utils.utils_plots.plot_utils_general import plot_corner
@@ -49,15 +51,17 @@ from ..utils.utils_astro.get_default_cosmology import get_default_cosmology
 
 
 class LensModel :
+    _LENSING_COLUMNS = ['magnification', 'convergence', 'shear', 'gamma1', 'gamma2', 'time', 'tangential_magnification', 'radial_magnification', 'ra_source', 'dec_source']
+
     def __init__(self, model_path, image=None, workspace=None, compute_predictions=True, verbose=True, use_best=False) :
-        self.image = image
+        self.Image = image
         self.workspace = workspace
         self.reference = None
         self.saturation = 1.
         self.lt = None
         self.z_lens = None
         self.mult = None
-        self.source = None
+        self.sources = None
         self.images = None
         self.images_filtered = None
         self.arclets = None
@@ -66,6 +70,8 @@ class LensModel :
         self.caustic_curve_plot = None
         self.curves = None
         self.current_map_ImageItem = None
+        self.current_sample_index = None
+        self._current_map_name = None   # name of the map currently plotted ('convergence', 'magnification'...)
         self.map_histogram = None
         self._map_histogram_toggle_btn = None
         self.map_cmap = 'viridis'
@@ -123,8 +129,8 @@ class LensModel :
 
         # If no Image was provided, build an empty placeholder one centered on the
         # model's reference coordinates (read from the parameter/best file), before any
-        # of the catalog-loading code below needs a valid self.image.
-        if self.image is None :
+        # of the catalog-loading code below needs a valid self.Image.
+        if self.Image is None :
             from ..image import Image   # local import to avoid a circular import with image.py
             ref = None
             for param_dict in (self.param, self.param_best) :
@@ -134,7 +140,7 @@ class LensModel :
             if ref is None :
                 self._vprint("No reference coordinates found in parameter file; centering the auto-created Image on (0, 0).")
                 ref = (0., 0.)
-            self.image = Image(wcs=ref, workspace=self.workspace)
+            self.Image = Image(wcs=ref, workspace=self.workspace)
 
         # Get bayes file path if it exists
         self.bayes_file_path = os.path.join(self.model_dir, 'bayes.dat') if 'bayes.dat' in os.listdir(self.model_dir) else None
@@ -159,7 +165,7 @@ class LensModel :
             self.families = []
             self.broad_families = []
             self.which = []
-            import_multiple_images(self, self.mult_path, self.image, units='pixel', marker='o', alpha=[1,0], saturation=0.8)
+            import_multiple_images(self, self.mult_path, ellipticity_units='pixel', marker='o', alpha=[1,0], saturation=0.8)
         
         # Get the lens redshift if unique
         if self.param is not None  or self.param_best is not None :
@@ -182,9 +188,11 @@ class LensModel :
         self._FileToUse = None
         if self.param_file_path is not None and not (use_best and self.best_file_path is not None) :
             self._FileToUse = os.path.basename(self.param_file_path)
+            using_best_file = False
         elif self.best_file_path is not None :
             self._vprint("Parameter file not found, using best.par file instead. Limited statistics capabilities available.")
             self._FileToUse = os.path.basename(self.best_file_path)
+            using_best_file = True
         else :
             self._vprint("No best file or parameter file found."
                          "Make sure parameter file has extension '.par' or best file has name 'best.par'")
@@ -233,9 +241,15 @@ class LensModel :
                         # the get_chains() function flips the log likelihood for some reason, so we flip it back
                         self.samples_table['ln(Lhood)'] = -self.samples_table['ln(Lhood)']
                         self.lt.setBayesModel(method=-4)
+                        self.best_sample_index = int(np.argmin(self.samples_table['Chi2']))
+                        self.current_sample_index = self.best_sample_index
                     except RuntimeError :
                         self._vprint("Error reading Bayes models. Try restarting your kernel before importing new lens model.")
                 self.reference = (self.lt.M.ref_ra, self.lt.M.ref_dec)
+                if not using_best_file :
+                    self.lt.setBayesModel(method=-4)
+                self._field_from_parameter_file = self.lt.get_field([])
+
         
         
         # some useful initializations
@@ -248,7 +262,6 @@ class LensModel :
         
         # compute sources and images from multiple images
         if self.mult is not None and self.lt is not None and compute_predictions :
-            self.add_lensing_columns(cat=self.mult.cat)
             self.compute_sources_and_images()
 
         # read burnin and chires files
@@ -259,37 +272,49 @@ class LensModel :
         self.cosmo = self._get_cosmo()
 
         # Load the caustic and critical curves if they exist
-        self._get_curves()
+        self._load_curves()
         
         # set initial default source redshift
         if getattr(self, 'z_lens', None) is not None :
-            self.Dl = self.cosmo.angular_diameter_distance_z1z2(0., self.z_lens)
+            self.Dl = self.cosmo.angular_diameter_distance(0., self.z_lens)
             self.z_source = np.ceil(self.z_lens) + 2.
-            self._get_maps_zinf()
+            self._get_maps_zinf(use_ROI=False, recompute=False)
             self._update_z_source()
             
-
-
-
-
-
-
-
-            
-    def compute_sources_and_images(self, ngrid=256, restrict_to_mult_field=False) :
-        if self.source is not None :
-            self.source.clear()
+    def compute_sources_and_images(self, ngrid=256, restrict_to_mult_field=False, recompute=False) :
+        if self.sources is not None :
+            self.sources.clear()
         if self.images is not None :
             self.images.clear()
         
-        self._vprint("Computing sources")
+        signature = self._predictions_signature(ngrid, restrict_to_mult_field)
+        predictions = None if recompute else self._load_predictions(signature)
+        
+        if predictions is not None :
+            for name, col in predictions['mult_lensing_columns'].items() :
+                if name in self.mult.cat.colnames :
+                    self.mult.cat.replace_column(name, col)
+                else :
+                    self.mult.cat.add_column(col, name=name)
+        else :
+            self._vprint("Computing sources")
+            self.add_lensing_columns(cat=self.mult.cat, overwrite=True)
+        
         source = self.mult.cat.copy()
+
+        # Remove the rows with ra_source and dec_source that are NaN
+        to_remove_indices = []
+        for i, source_row in enumerate(source) :
+            if np.isnan(source_row['ra_source']) or np.isnan(source_row['dec_source']) :
+                to_remove_indices.append(i)
+        source.remove_rows(to_remove_indices)
+
         source.rename_column('ra', 'ra_image')
         source.rename_column('dec', 'dec_image')
         source.rename_column('ra_source', 'ra')
         source.rename_column('dec_source', 'dec')
         
-        import_multiple_images(self, source, self.image, AttrName='source', units='pixel', marker='x', alpha=[1,1], saturation=1., scale=0.5)
+        import_multiple_images(self, source, AttrName='sources', ellipticity_units='pixel', marker='x', alpha=[1,1], saturation=1., scale=0.5)
         
         # Format source catalog in the Lenstool format
         source.rename_column('id', 'n')
@@ -305,43 +330,110 @@ class LensModel :
                 to_remove.append(i)
 
         source.remove_rows(to_remove)
-        self._vprint('done')
         
-        self._vprint("Computing images")
-        _initial_ngrid_value = self.lt.G.ngrid
-        self.lt.set_grid(ngrid, 0)
-        
-        if restrict_to_mult_field :
-            xr, yr = self.world_to_relative(self.mult.cat['ra'], self.mult.cat['dec'])
-            _initial_field = self.lt.get_field([])
-            self.lt.set_field([np.min(xr)-1., np.max(xr)+1., np.min(yr)-1., np.max(yr)+1.])
-        
-        self.lt.set_sources(source)
-        self.lt.e_lensing()
-        image = self.lt.get_images()
-        
-        image['ra'], image['dec'] = self.relative_to_world(image['x'], image['y'])
-        image['x'], image['y'] = self.image.world_to_image(image['ra'], image['dec'])
-        
-        image.rename_column('n', 'id')
-        
-        cols_to_add = [[], [], []]
-        
-        for row in image :
-            i = np.where(self.mult.cat['id']==row['id'])[0][0]
+        if predictions is not None :
+            image = predictions['images']
+        else :
+            self._vprint('done')
+            self._vprint("Computing images")
+            _initial_ngrid_value = self.lt.G.ngrid
+            self.lt.set_grid(ngrid, 0)
+            
+            if restrict_to_mult_field :
+                xr, yr = self.world_to_relative(self.mult.cat['ra'], self.mult.cat['dec'])
+                _initial_field = self.lt.get_field([])
+                self.lt.set_field([np.min(xr)-1., np.max(xr)+1., np.min(yr)-1., np.max(yr)+1.])
+            
+            self.lt.set_sources(source)
+            self.lt.e_lensing()
+            image = self.lt.get_images()
+            
+            image['ra'], image['dec'] = self.relative_to_world(image['x'], image['y'])
+            
+            image.rename_column('n', 'id')
+            
+            cols_to_add = [[], [], []]
+            
+            for row in image :
+                i = np.where(self.mult.cat['id']==row['id'])[0][0]
+                for j, colname in enumerate(['family','broad_family', 'confidence']) :
+                    cols_to_add[j].append(self.mult.cat[colname][i])
             for j, colname in enumerate(['family','broad_family', 'confidence']) :
-                cols_to_add[j].append(self.mult.cat[colname][i])
-        for j, colname in enumerate(['family','broad_family', 'confidence']) :
-            image.add_column(cols_to_add[j], name=colname)
+                image.add_column(cols_to_add[j], name=colname)
+            
+            self.lt.set_grid(_initial_ngrid_value, 0)
+            if restrict_to_mult_field :
+                self.lt.set_field(_initial_field)
+            
+            self._save_predictions(signature, image)
+            self._vprint('done')
         
-        import_multiple_images(self, image, self.image, AttrName='images', units='pixel', marker='+', alpha=[1,1], saturation=1., scale=0.75)
-        import_multiple_images(self, image, self.image, AttrName='images_filtered', units='pixel', marker='+', alpha=[1,1], saturation=1., scale=0.75)
+        # Pixel coordinates depend on the current Image, so they are never taken from the saved predictions
+        image['x'], image['y'] = self.Image.world_to_image(image['ra'], image['dec'])
+        
+        import_multiple_images(self, image, AttrName='images', ellipticity_units='pixel', marker='+', alpha=[1,1], saturation=1., scale=0.75)
+        import_multiple_images(self, image, AttrName='images_filtered', ellipticity_units='pixel', marker='+', alpha=[1,1], saturation=1., scale=0.75)
         self.filter_image()
-        
-        self.lt.set_grid(_initial_ngrid_value, 0)
-        if restrict_to_mult_field :
-            self.lt.set_field(_initial_field)
-        self._vprint('done')
+    
+    def _get_predictions_path(self) :
+        # Same layout as the displacement maps: predictions of a given bayes sample live in the
+        # 'samples_predictions' subfolder, predictions without sample index in the model directory.
+        current_sample_index = getattr(self, 'current_sample_index', None)
+        if current_sample_index is not None :
+            return os.path.join(self.model_dir, 'samples_predictions', f'predictions_sample{current_sample_index}.fits')
+        return os.path.join(self.model_dir, 'predictions.fits')
+    
+    def _predictions_signature(self, ngrid, restrict_to_mult_field) :
+        # Hash of every input the predictions depend on, used to detect outdated saved predictions
+        h = hashlib.sha1()
+        for name in ['id', 'ra', 'dec', 'z'] :
+            if name in self.mult.cat.colnames :
+                h.update(np.asarray(self.mult.cat[name]).astype(str).tobytes())
+        h.update(np.asarray(self.lt.get_field([]), dtype=float).tobytes())
+        h.update(f'ngrid={ngrid}_restrict={restrict_to_mult_field}'.encode())
+        current_sample_index = getattr(self, 'current_sample_index', None)
+        samples_table = getattr(self, 'samples_table', None)
+        if current_sample_index is not None and samples_table is not None :
+            h.update(np.asarray(list(samples_table[current_sample_index]), dtype=float).tobytes())
+        else :
+            with open(os.path.join(self.model_dir, self._FileToUse), 'rb') as f :
+                h.update(f.read())
+        return h.hexdigest()
+    
+    def _save_predictions(self, signature, image) :
+        path = self._get_predictions_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        header = fits.Header()
+        header['SIGNATUR'] = (signature, 'Hash of the inputs of the predictions')
+        mult_hdu = fits.table_to_hdu(self.mult.cat[['id'] + self._LENSING_COLUMNS])
+        mult_hdu.name = 'MULT'
+        images_hdu = fits.table_to_hdu(image)
+        images_hdu.name = 'IMAGES'
+        hdul = fits.HDUList([fits.PrimaryHDU(header=header), mult_hdu, images_hdu])
+        hdul.writeto(path, overwrite=True)
+    
+    def _load_predictions(self, signature) :
+        path = self._get_predictions_path()
+        filename = os.path.basename(path)
+        if not os.path.exists(path) :
+            self._vprint(f'Saved predictions ({filename}) not found.')
+            return None
+        try :
+            saved_signature = fits.getheader(path, 0).get('SIGNATUR')
+            if saved_signature != signature :
+                self._vprint(f'{filename} does not match the current model, multiple images or field. Recomputing...')
+                return None
+            # mask_invalid=False keeps NaNs as NaNs instead of masked values, as in the freshly computed catalogs
+            mult_table = Table.read(path, hdu='MULT', character_as_bytes=False, mask_invalid=False)
+            image = Table.read(path, hdu='IMAGES', character_as_bytes=False, mask_invalid=False)
+        except Exception :
+            self._vprint(f'{filename} could not be read. Recomputing...')
+            return None
+        if len(mult_table) != len(self.mult.cat) or not np.all(np.asarray(mult_table['id']) == np.asarray(self.mult.cat['id'])) :
+            self._vprint(f'{filename} does not match the current multiple images. Recomputing...')
+            return None
+        self._vprint(f'{filename} found and matches the current model. Using saved predicted sources and images.')
+        return {'mult_lensing_columns': {name: mult_table[name] for name in self._LENSING_COLUMNS}, 'images': image}
     
     def _vprint(self, *args, **kwargs) :
         if self.verbose :
@@ -358,19 +450,86 @@ class LensModel :
             self.potfile.clear()
         if path is not None :        
             potfile_Table = read_potfile(path)
-            self.potfile = self.image.make_catalog(potfile_Table, color=[1.,0.,0.], units='arcsec', verbose=self.verbose)
+            self.potfile = Catalog(potfile_Table, Image=self.Image, color=[1.,0.,0.], ellipticity_units='arcsec', workspace=self.workspace, verbose=self.verbose)
             self.potfile.workspace = self.workspace
     
-    def _get_maps_zinf(self) :
-        self._displacements_maps_zinf_path = os.path.join(self.model_dir, 'dpl_zinf.fits')
-        if os.path.exists(self._displacements_maps_zinf_path) :
-            self._vprint('dpl_zinf.fits found')
-            with fits.open(self._displacements_maps_zinf_path) as hdul :
-                dx_map_zinf, dy_map_zinf, dmap_wcs = hdul['dx'].data, hdul['dy'].data, WCS(hdul[0].header)
+    def _ROI_is_in_field(self, field=None) :
+        if field is None :
+            field = self.get_field()
+        field_from_ROI = self.get_field_from_ROI()
+        ROI_is_in_field = field_from_ROI[0] >= field[0] and field_from_ROI[1] <= field[1] and field_from_ROI[2] >= field[2] and field_from_ROI[3] <= field[3]
+        return ROI_is_in_field
+
+    def _get_maps_zinf(self, use_ROI=False, field=None, npix=None, recompute=False) :
+        ## We store two types of displacements maps here:
+        ## 1. The main displacement maps for the field specifies in the parameter file
+        ## 2. Secondary/local displacement maps for the current ROI
+
+        current_field = self.lt.get_field([])
+        if use_ROI and field is None :
+            if self._ROI_is_in_field() :
+                self.set_field_from_ROI()
+            else :
+                raise ValueError('ROI is not in the field. Please select a ROI that is within the field.')
+        elif field is not None :
+            self.set_field(field) #This also sets the ROI from the field
+            use_ROI = True #So that the resulting maps get saved with the suffix '_ROI'
         else :
+            self.lt.set_field(self._field_from_parameter_file)
+
+        # If lenstool instance is not initialized (model is not from Lenstool), we can't compute the displacement maps, so:
+        if getattr(self, 'lt', None) is None :
+            recompute = False
+        
+        if use_ROI :
+            suffix = '_ROI'
+            npix = 200 if npix is None else npix
+            if getattr(self.Image.QWidget, 'current_ROI', None) is None :
+                raise ValueError('No ROI selected. Please select a ROI to compute the displacement maps for the current ROI.')
+        else :
+            suffix = ''
+            npix = 2000 if npix is None else npix
+        
+        # The best sample maps live in the model directory. Maps of any other sample are
+        # stored in the 'samples_maps' subfolder, with the sample index in the file name.
+        current_sample_index = getattr(self, 'current_sample_index', None)
+        best_sample_index = getattr(self, 'best_sample_index', None)
+        if current_sample_index is not None :
+            maps_dir = os.path.join(self.model_dir, 'samples_maps')
+            maps_filename = f'dpl_zinf{suffix}_sample{current_sample_index}.fits'
+        else :
+            maps_dir = self.model_dir
+            maps_filename = f'dpl_zinf{suffix}.fits'
+        
+        setattr(self, f'_displacements_maps_zinf_path{suffix}', os.path.join(maps_dir, maps_filename))
+
+        if not recompute :
+            if os.path.exists(getattr(self, f'_displacements_maps_zinf_path{suffix}')) :
+                self._vprint(f'{maps_filename} found')
+                with fits.open(getattr(self, f'_displacements_maps_zinf_path{suffix}')) as hdul :
+                    dx_map_zinf, dy_map_zinf, dmap_wcs = hdul['dx'].data, hdul['dy'].data, WCS(hdul['dx'].header)
+                
+                if getattr(self, 'lt', None) is not None : #because otherwise we won't be able to recompute
+                    if self.lt.create_field_wcs(npix, npix).to_header() != dmap_wcs.to_header() :
+                        recompute = True
+                        self._vprint('Saved displacement maps WCS does not match the {} with npix={}. Recomputing...'.format('current ROI' if use_ROI else 'field from parameter file', npix))
+                    else :
+                        self._vprint('Saved displacement maps WCS match the {} with npix={}. Using saved dpl_zinf{}.fits'.format('current ROI' if use_ROI else 'field from parameter file', npix, suffix))
+                else :
+                    self._vprint(f'Lenstool instance not initialized. Using available displacement maps dpl_zinf{suffix}.fits (will likely not match the current field).')
+            elif getattr(self, 'lt', None) is None :
+                raise ValueError(f'Lenstool instance not initialized and displacement maps not found. \
+                                If using displacement maps as model input, make sure they computed for DLS/DS=1 \
+                                and saved in the model directory as one fits file under the name dpl_zinf{suffix}.fits')
+            else :
+                recompute = True
+                self._vprint(f'Saved displacement maps (dpl_zinf{suffix}.fits) not found.')
+
+        if recompute :
             self._update_z_source()
             self._vprint(f"Computing displacement maps... (can take a little while)")
-            dx_map, dy_map, dmap_wcs = self.compute_displacement_maps()
+            dx_map, dy_map, dmap_wcs = self._Lenstool_compute_displacement_maps(npix=npix)
+            print(dmap_wcs)
             self._vprint('done')
             dx_map_zinf = dx_map / self.DlsDs
             dy_map_zinf = dy_map / self.DlsDs
@@ -381,39 +540,30 @@ class LensModel :
             hdul.append(fits.PrimaryHDU(header=header))
             hdul.append(fits.ImageHDU(data=dx_map_zinf, header=header, name='dx'))
             hdul.append(fits.ImageHDU(data=dy_map_zinf, header=header, name='dy'))
-            hdul.writeto(self._displacements_maps_zinf_path, overwrite=True)
+            if not getattr(self, '_prevent_save_maps', False) :
+                os.makedirs(maps_dir, exist_ok=True)
+                hdul.writeto(getattr(self, f'_displacements_maps_zinf_path{suffix}'), overwrite=True)
+                if current_sample_index==best_sample_index :
+                    hdul.writeto(os.path.join(self.model_dir, f'dpl_zinf{suffix}.fits'), overwrite=True)
 
-        self._dpl_zinf = {'dx': dx_map_zinf, 'dy': dy_map_zinf, 'wcs': dmap_wcs}
-        self._maps_wcs = dmap_wcs
+        setattr(self, f'_dpl_zinf{suffix}', {'dx': dx_map_zinf, 'dy': dy_map_zinf, 'wcs': dmap_wcs})
+        setattr(self, f'_maps_wcs{suffix}', dmap_wcs)
 
         # Get the x and y pixel scales (in degrees per pixel) from the WCS
-        self._maps_xpix2arcsec, self._maps_ypix2arcsec = np.abs(dmap_wcs.wcs.cdelt[0]) * 3600., np.abs(dmap_wcs.wcs.cdelt[1]) * 3600.
+        setattr(self, f'_maps_xpix2arcsec{suffix}', np.abs(dmap_wcs.wcs.cdelt[0]) * 3600.)
+        setattr(self, f'_maps_ypix2arcsec{suffix}', np.abs(dmap_wcs.wcs.cdelt[1]) * 3600.)
  
-        self.alpha_inf = np.array([dx_map_zinf, dy_map_zinf])
-        dx_map_zinf_pix_units = dx_map_zinf / self._maps_xpix2arcsec
-        dy_map_zinf_pix_units = dy_map_zinf / self._maps_ypix2arcsec
-        self.kappa_inf = (np.gradient(dx_map_zinf_pix_units)[1] + np.gradient(dy_map_zinf_pix_units)[0]) / 2
-        gamma_1_inf = (np.gradient(dx_map_zinf_pix_units)[1] - np.gradient(dy_map_zinf_pix_units)[0]) / 2
-        gamma_2_inf = (np.gradient(dx_map_zinf_pix_units)[0] + np.gradient(dy_map_zinf_pix_units)[1]) / 2
-        self.gamma_inf = np.array([gamma_1_inf, gamma_2_inf])
-        self.shear_inf = np.sqrt(gamma_1_inf**2 + gamma_2_inf**2)
+        setattr(self, f'alpha_inf{suffix}', np.array([dx_map_zinf, dy_map_zinf]))
+        dx_map_zinf_pix_units = dx_map_zinf / getattr(self, f'_maps_xpix2arcsec{suffix}')
+        dy_map_zinf_pix_units = dy_map_zinf / getattr(self, f'_maps_ypix2arcsec{suffix}')
+        setattr(self, f'kappa_inf{suffix}', (np.gradient(dx_map_zinf_pix_units)[1] + np.gradient(dy_map_zinf_pix_units)[0]) / 2)
+        setattr(self, f'gamma_1_inf{suffix}', (np.gradient(dx_map_zinf_pix_units)[1] - np.gradient(dy_map_zinf_pix_units)[0]) / 2)
+        setattr(self, f'gamma_2_inf{suffix}', (np.gradient(dx_map_zinf_pix_units)[0] + np.gradient(dy_map_zinf_pix_units)[1]) / 2)
+        setattr(self, f'gamma_inf{suffix}', np.array([getattr(self, f'gamma_1_inf{suffix}'), getattr(self, f'gamma_2_inf{suffix}')]))
+        setattr(self, f'shear_inf{suffix}', np.sqrt(getattr(self, f'gamma_1_inf{suffix}')**2 + getattr(self, f'gamma_2_inf{suffix}')**2))
 
-    def _get_curves(self) :
-        self.lt_curves_path = os.path.join(self.model_dir, 'lt_curves.pkl')
-        if os.path.exists(self.lt_curves_path) :
-            self._vprint('lt_curves.pkl found')
-            with open(self.lt_curves_path, 'rb') as f :
-                self.lt_curves = pickle.load(f)
-        else :
-            self.lt_curves = {}
-
-        self.lt_caustics_path = os.path.join(self.model_dir, 'lt_caustics.pkl')
-        if os.path.exists(self.lt_caustics_path) :
-            self._vprint('lt_caustics.pkl found')
-            with open(self.lt_caustics_path, 'rb') as f :
-                self.lt_caustics = pickle.load(f)
-        else :
-            self.lt_caustics = {}
+        self._update_z_source()
+        self.lt.set_field(current_field)
     
     def plot(self, which=None) :
         if which is not None :
@@ -421,9 +571,9 @@ class LensModel :
         if self.mult is not None :
             self.mult.plot() #marker='o', scale=1.25)#size=1.5, linewidth=2)
             self.mult.plot_column('id')
-        if self.source is not None :
-            self.source.plot() #marker='x', alpha=[1,1], saturation=1., scale=0.5)
-            #self.source.plot_column('id')
+        if self.sources is not None :
+            self.sources.plot() #marker='x', alpha=[1,1], saturation=1., scale=0.5)
+            #self.sources.plot_column('id')
         #if self.images is not None :
         #    #self.images.plot(marker='x', alpha=[1,1], saturation=1., scale=1)
         #    #self.images.plot_column('id')
@@ -445,10 +595,10 @@ class LensModel :
         if self.curves is not None :
             self.curves.clear()
         if self.critical_curve_plot is not None :
-            self.image.ImageView.removeItem(self.critical_curve_plot)
+            self.Image.ImageView.removeItem(self.critical_curve_plot)
             self.critical_curve_plot = None
         if self.caustic_curve_plot is not None :
-            self.image.ImageView.removeItem(self.caustic_curve_plot)
+            self.Image.ImageView.removeItem(self.caustic_curve_plot)
             self.caustic_curve_plot = None
             
     def set_which(self, *names) :
@@ -926,27 +1076,15 @@ class LensModel :
         self._vprint(f"Optimized parameter file written to {output_path}")
         return output_path
 
-    def set_z_source(self, z, color=[255,100,255], recompute=False, plot_critical=True, plot_caustic=False) :
+    def set_z_source(self, z) :
         self.z_source = z
         self._vprint(self.best_file_path)
         self._vprint(os.getcwd())
         #self.lt.set_grid(50, 0)
 
-        ######## Curves ########
-        if z not in self.lt_curves.keys() or recompute :
-            self.compute_lt_curve(z)
-        self.lt_curve_coords_relative = self.lt_curves[z]
-        self.lt_caustic_coords_relative = self.lt_caustics[z]
-        self._curves_add_all_coords()
-        if plot_critical :
-            self.plot_lt_curve(color=color, which='critical')
-        if plot_caustic :
-            self.plot_lt_curve(color=[0, 255, 255], which='caustic')
-        
+        self._update_curves()
         self._update_z_source()
 
-        mmap, wcs = self.mu, self._maps_wcs
-        self.get_magnification = MakeFunctionFromMap(mmap, wcs)
     
     def start_im2source(self) :
         start_im2source(self)
@@ -957,7 +1095,7 @@ class LensModel :
     def start_magnification(self) :
         return None
     
-    def add_lensing_columns(self, cat=None, which_cat='imported_cat', index=None, z_source=None, overwrite=None) :
+    def add_lensing_columns(self, cat=None, which_cat='imported_cat', index=None, z_source=None, overwrite=None, disable_tqdm=False) :
         if cat is None :
             if index is not None :
                 if self.workspace is not None :
@@ -970,9 +1108,9 @@ class LensModel :
                 else :
                     cat = None
             else :
-                cat = getattr(self.image, which_cat, None).cat
+                cat = getattr(self.Image, which_cat, None).cat
         
-        lensing_columns = ['magnification', 'convergence', 'shear', 'gamma1', 'gamma2', 'time', 'tangential_magnification', 'radial_magnification', 'ra_source', 'dec_source']
+        lensing_columns = self._LENSING_COLUMNS
         check = False
         existing_cols = []
         for name in lensing_columns :
@@ -995,9 +1133,7 @@ class LensModel :
             
             ra_source_col = np.full(len(cat), np.nan)
             dec_source_col = np.full(len(cat), np.nan)
-            
-            initial_field = self.lt.get_field([])
-            
+                        
             z_colname = None
             for name in ['z', 'z_spec', 'zspec', 'z_phot', 'zphot'] :
                 if name in cat.colnames :
@@ -1007,53 +1143,25 @@ class LensModel :
                 self._vprint('Redshift column not found in catalog. Using current source redshift = ' + str(self.z_source))
                 z_source = self.z_source
                 
-            for i in tqdm(range(len(cat))) :
+            for i in tqdm(range(len(cat)), disable=disable_tqdm) :
                 z = cat[z_colname][i] if z_source is None else z_source
                 if z>self.z_lens : # Also returns False if z is np.nan
                     #print(str(cat['id'][i]) + ': computing lensing maps at redshift ' + str(z))
                     ra, dec = cat['ra'][i], cat['dec'][i]
-                    world_coord = SkyCoord(ra, dec, unit='deg')
-                    xr, yr = self.world_to_relative(ra, dec)
-                    #delta = 1.
-                    delta = self.image.pix_deg_scale * 3600 / 2
-                    self.lt.set_field([xr-delta, xr+delta, yr-delta, yr+delta])
-                    
-                    #npix = 11
-                    npix = 2
-                    ampli, wcs = self.lt.g_ampli(1, npix, z)
-                    mu_col[i] = np.mean(ampli)
-                    
-                    #if False : # this crashes Lenstool if 
-                    try :
-                        kappa, wcs = self.lt.g_mass(1, npix, self.z_lens, z)
-                    except ZeroDivisionError :
-                        self.lt.set_field([xr-1., xr+1., yr-1., yr+1.])
-                        kappa, wcs = self.lt.g_mass(1, 3, self.z_lens, z)
-                        self.lt.set_field([xr-delta, xr+delta, yr-delta, yr+delta])
-                    
-                    kappa_col[i] = np.mean(kappa)
+
+                    mu_col[i] = self.compute_magnification(ra, dec, z)
+                    kappa_col[i] = self.compute_convergence(ra, dec, z)
+                    time_col[i] = self.compute_time(ra, dec, z)
+                    gamma_col[i] = self.compute_shear(ra, dec, z)
                     #gamma_col[i] = ( (1-kappa_col[i])**2 - 1/mu_col[i] )**0.5
-                    
-                    dx, dy, wcs = self.lt.g_dpl(npix, z)
-                    dx = np.mean(dx)
-                    dy = np.mean(dy)                    
+                    gamma1_col[i] = self.compute_shear(ra, dec, z, which='gamma1')
+                    gamma2_col[i] = self.compute_shear(ra, dec, z, which='gamma2')
+                    dx, dy = self.compute_displacement(ra, dec, z)
+
                     ra_source_col[i] = ra + dx /3600 /np.cos( dec * np.pi/180 )
                     dec_source_col[i] = dec - dy /3600
-
-                    time, wcs = self.lt.g_time(1, npix, z)
-                    time_col[i] = np.mean(time)
-
-                    shear, wcs = self.lt.g_shear(1, npix, z)
-                    gamma_col[i] = np.mean(shear)
-
-                    shear1, wcs = self.lt.g_shear(3, npix, z)
-                    gamma1_col[i] = np.mean(shear1)
-
-                    shear2, wcs = self.lt.g_shear(4, npix, z)
-                    gamma2_col[i] = np.mean(shear2)
-
-                #else :
-                    #print(str(cat['id'][i]) + ': redshift ' + str(z) + ' lower than lens redshift --> NaN')
+                else :
+                    print(str(cat['id'][i]) + ': redshift ' + str(z) + ' lower than lens redshift --> NaN')
                 
                 tmu_col[i] = 1 / (1 - kappa_col[i] - gamma_col[i] )
                 rmu_col[i] = 1 / (1 - kappa_col[i] + gamma_col[i] )
@@ -1064,118 +1172,173 @@ class LensModel :
                     cat.replace_column(name, columns_to_add[i])
                 else :
                     cat.add_column(columns_to_add[i], name=name)
-            self.lt.set_field(initial_field)
     
-    def compute_lt_curve(self, z=None, limitHigh=0.5, limitLow=0.1) :
+    def _save_curves(self) :
+        #if self.current_sample_index==self.best_sample_index :
+        #    with open(self._curves_path, 'wb') as f:
+        #        curves_dict = {
+        #            'critical': self.critical_dict[self.current_sample_index],
+        #            'caustic': self.caustics_dict[self.current_sample_index]
+        #        }
+        #        pickle.dump(curves_dict, f)
+        #else :
+        dir_path = os.path.join(self.model_dir, 'samples_curves')
+        os.makedirs(dir_path, exist_ok=True)
+        path = os.path.join(dir_path, f'curves_{self.current_sample_index}.pkl')
+        with open(path, 'wb') as f :
+            curves_dict = {
+                'critical': self.critical_dict[self.current_sample_index],
+                'caustic': self.caustics_dict[self.current_sample_index]
+            }
+            pickle.dump(curves_dict, f)
+
+    def _load_curves(self) :
+        self.critical_dict = {}
+        self.caustics_dict = {}
+        #self._curves_path = os.path.join(self.model_dir, 'curves.pkl')
+        #if os.path.exists(self._curves_path) :
+        #    self._vprint('curves.pkl found')
+        #    with open(self._curves_path, 'rb') as f :
+        #        curves_dict = pickle.load(f)
+        #        self.critical_dict[self.best_sample_index] = curves_dict['critical']
+        #        self.caustics_dict[self.best_sample_index] = curves_dict['caustic']
+        if os.path.exists(os.path.join(self.model_dir, 'samples_curves')) :
+            for file in os.listdir(os.path.join(self.model_dir, 'samples_curves')) :
+                if file.endswith('.pkl') :
+                    with open(os.path.join(self.model_dir, 'samples_curves', file), 'rb') as f :
+                        try :
+                            index = int(file.split('_')[1].split('.')[0])
+                            curves_dict = pickle.load(f)
+                            self.critical_dict[index] = curves_dict['critical']
+                            self.caustics_dict[index] = curves_dict['caustic']
+                        except :
+                            self._vprint(f'{file} does not match naming standard for curves. Skipping...')
+
+    def _update_curves(self, recompute=False) :
+        curves_exist = False
+        if self.current_sample_index in self.critical_dict :
+            if self.z_source in self.critical_dict[self.current_sample_index] :
+                curves_exist = True
+
+        if not curves_exist or recompute :
+            self.compute_curves(self.z_source)
+            self._save_curves()
+        else :
+            self._critical_coords_relative = self.critical_dict[self.current_sample_index][self.z_source]
+            self._caustic_coords_relative = self.caustics_dict[self.current_sample_index][self.z_source]
+            self._curves_add_all_coords()
+        
+        self.plot_curves(which='critical')
+        self.plot_curves(which='caustic')
+        
+    def compute_curves(self, z=None, limitHigh=0.5, limitLow=0.1) :
         if z==None :
             z = self.z_source
         self._vprint('Computing critical curve (can take a little while)...')
-        self.lt_curve = self.lt.criticnew(zs=z, limitHigh=limitHigh, limitLow=limitLow) #limitHigh=1., limitLow=0.05
+        self._last_lt_curve = self.lt.criticnew(zs=z, limitHigh=limitHigh, limitLow=limitLow) #limitHigh=1., limitLow=0.05
         
-        ni = len(self.lt_curve[0])
-        ne = len(self.lt_curve[1])
-        lt_curve_xr = np.zeros(ni + ne)
-        lt_curve_yr = np.zeros(ni + ne)
+        ni = len(self._last_lt_curve[0])
+        ne = len(self._last_lt_curve[1])
+        lt_critical_xr = np.zeros(ni + ne)
+        lt_critical_yr = np.zeros(ni + ne)
         for i in range(ni) :
-            lt_curve_xr[i] = self.lt_curve[0][i].I.x
-            lt_curve_yr[i] = self.lt_curve[0][i].I.y
+            lt_critical_xr[i] = self._last_lt_curve[0][i].I.x
+            lt_critical_yr[i] = self._last_lt_curve[0][i].I.y
         for i in range(ne) :
-            lt_curve_xr[ni+i] = self.lt_curve[1][i].I.x
-            lt_curve_yr[ni+i] = self.lt_curve[1][i].I.y
+            lt_critical_xr[ni+i] = self._last_lt_curve[1][i].I.x
+            lt_critical_yr[ni+i] = self._last_lt_curve[1][i].I.y
             
-        lt_curve_ra, lt_curve_dec = self.relative_to_world(lt_curve_xr, lt_curve_yr)
-        lt_curve_x, lt_curve_y = self.image.world_to_image(lt_curve_ra, lt_curve_dec)
-        self.lt_curve_coords_image = [lt_curve_x, self.image.image_data.shape[0] - lt_curve_y]
-        self.lt_curve_coords_world = [lt_curve_ra, lt_curve_dec]
-        self.lt_curve_coords_relative = [lt_curve_xr, lt_curve_yr]
+        self._critical_coords_relative = [lt_critical_xr, lt_critical_yr]
         self._vprint('done')
-        
-        self.lt_curves[z] = self.lt_curve_coords_relative
-        with open(self.lt_curves_path, 'wb') as f:
-            pickle.dump(self.lt_curves, f)
-        
+
+        if self.current_sample_index not in self.critical_dict :
+            self.critical_dict[self.current_sample_index] = {}
+        self.critical_dict[self.current_sample_index][z] = self._critical_coords_relative
         
         ###### Caustics ######
-        ni = len(self.lt_curve[0])
-        ne = len(self.lt_curve[1])
+        ni = len(self._last_lt_curve[0])
+        ne = len(self._last_lt_curve[1])
         lt_caustic_xr = np.zeros(ni + ne)
         lt_caustic_yr = np.zeros(ni + ne)
         for i in range(ni) :
-            lt_caustic_xr[i] = self.lt_curve[0][i].S.x
-            lt_caustic_yr[i] = self.lt_curve[0][i].S.y
+            lt_caustic_xr[i] = self._last_lt_curve[0][i].S.x
+            lt_caustic_yr[i] = self._last_lt_curve[0][i].S.y
         for i in range(ne) :
-            lt_caustic_xr[ni+i] = self.lt_curve[1][i].S.x
-            lt_caustic_yr[ni+i] = self.lt_curve[1][i].S.y
+            lt_caustic_xr[ni+i] = self._last_lt_curve[1][i].S.x
+            lt_caustic_yr[ni+i] = self._last_lt_curve[1][i].S.y
             
-        lt_caustic_ra, lt_caustic_dec = self.relative_to_world(lt_caustic_xr, lt_caustic_yr)
-        lt_caustic_x, lt_caustic_y = self.image.world_to_image(lt_caustic_ra, lt_caustic_dec)
-        self.lt_caustic_coords_image = [lt_caustic_x, self.image.image_data.shape[0] - lt_caustic_y]
-        self.lt_caustic_coords_world = [lt_caustic_ra, lt_caustic_dec]
-        self.lt_caustic_coords_relative = [lt_caustic_xr, lt_caustic_yr]
+        self._caustic_coords_relative = [lt_caustic_xr, lt_caustic_yr]
         self._vprint('done')
         
-        self.lt_caustics[z] = self.lt_caustic_coords_relative
-        with open(self.lt_caustics_path, 'wb') as f:
-            pickle.dump(self.lt_caustics, f)
-        
-        self.plot_lt_curve()
+        if self.current_sample_index not in self.caustics_dict :
+            self.caustics_dict[self.current_sample_index] = {}
+        self.caustics_dict[self.current_sample_index][z] = self._caustic_coords_relative
+
+        self._curves_add_all_coords()
     
     def _curves_add_all_coords(self) :
-        lt_curve_xr, lt_curve_yr = self.lt_curve_coords_relative
-        lt_curve_ra, lt_curve_dec = self.relative_to_world(lt_curve_xr, lt_curve_yr)
-        lt_curve_x, lt_curve_y = self.image.world_to_image(lt_curve_ra, lt_curve_dec)
+        # Computes the image and world coordinates of the critical and caustic curves
+        lt_critical_xr, lt_critical_yr = self._critical_coords_relative
+        lt_critical_ra, lt_critical_dec = self.relative_to_world(lt_critical_xr, lt_critical_yr)
+        lt_critical_x, lt_critical_y = self.Image.world_to_image(lt_critical_ra, lt_critical_dec)
         
-        self.lt_curve_coords_world = [lt_curve_ra, lt_curve_dec]
-        self.lt_curve_coords_image = [lt_curve_x, self.image.image_data.shape[0] - lt_curve_y]
+        self._critical_coords_world = [lt_critical_ra, lt_critical_dec]
+        self._critical_coords_image = [lt_critical_x, self.Image.image_data.shape[0] - lt_critical_y]
         
-        lt_caustic_xr, lt_caustic_yr = self.lt_caustic_coords_relative
+        lt_caustic_xr, lt_caustic_yr = self._caustic_coords_relative
         lt_caustic_ra, lt_caustic_dec = self.relative_to_world(lt_caustic_xr, lt_caustic_yr)
-        lt_caustic_x, lt_caustic_y = self.image.world_to_image(lt_caustic_ra, lt_caustic_dec)
+        lt_caustic_x, lt_caustic_y = self.Image.world_to_image(lt_caustic_ra, lt_caustic_dec)
         
-        self.lt_caustic_coords_world = [lt_caustic_ra, lt_caustic_dec]
-        self.lt_caustic_coords_image = [lt_caustic_x, self.image.image_data.shape[0] - lt_caustic_y]
+        self._caustic_coords_world = [lt_caustic_ra, lt_caustic_dec]
+        self._caustic_coords_image = [lt_caustic_x, self.Image.image_data.shape[0] - lt_caustic_y]
     
-    def plot_lt_curve(self, color=[255, 0, 255], which='critical') :
+    def plot_curves(self, color=None, which='critical') :
         attr_name = 'critical_curve_plot' if which=='critical' else 'caustic_curve_plot'
         existing_plot = getattr(self, attr_name)
         if existing_plot is not None :
-            self.image.ImageView.removeItem(existing_plot)
+            self.Image.ImageView.removeItem(existing_plot)
         
         if which=='critical' :
-            coords = self.lt_curve_coords_image
+            coords = self._critical_coords_image
+            color = [255, 0, 255] if color is None else color
         elif which=='caustic' :
-            coords = self.lt_caustic_coords_image
-        
+            coords = self._caustic_coords_image
+            color = [0, 255, 255] if color is None else color
+
         curve_coords_image_sorted = break_curves(coords)
-        #curve_coords_image_sorted = sort_points(coords, distance_threshold=1.0/(self.image.pix_deg_scale*3600), angle_threshold=np.pi)
-        if which=='critical' :
-            self.lt_curve_coords_image_sorted = curve_coords_image_sorted
+        #curve_coords_image_sorted = sort_points(coords, distance_threshold=1.0/(self.Image.pix_deg_scale*3600), angle_threshold=np.pi)
+        self._curve_coords_image_sorted = curve_coords_image_sorted
         
         new_plot = pg.PlotDataItem()
         new_plot.setPen( color=color+[255], width=4.0001 )
         new_plot.setData(curve_coords_image_sorted[0], curve_coords_image_sorted[1])
-        self.image.ImageView.addItem(new_plot)
+        self.Image.ImageView.addItem(new_plot)
         setattr(self, attr_name, new_plot)
 
-    def clear_lt_curve(self, which='critical') :
+    def clear_curves(self, which='critical') :
         """Remove the currently plotted critical or caustic curve, without recomputing anything."""
         attr_name = 'critical_curve_plot' if which=='critical' else 'caustic_curve_plot'
         existing_plot = getattr(self, attr_name)
         if existing_plot is not None :
-            self.image.ImageView.removeItem(existing_plot)
+            self.Image.ImageView.removeItem(existing_plot)
             setattr(self, attr_name, None)
 
     def plot_convergence(self) :
         self._plot_map(self.kappa, self._maps_wcs)
+        self._current_map_name = 'convergence'
     def plot_magnification(self) :
         data = np.abs(self.mu) if self.magnification_abs else self.mu
         self._plot_map(data, self._maps_wcs)
+        self._current_map_name = 'magnification'
     def plot_tangential_magnification(self) :
         self._plot_map(self.rmu, self._maps_wcs)
+        self._current_map_name = 'tangential_magnification'
     def plot_radial_magnification(self) :
         self._plot_map(self.tmu, self._maps_wcs)
+        self._current_map_name = 'radial_magnification'
     def plot_shear(self) :
         self._plot_map(self.shear, self._maps_wcs)
+        self._current_map_name = 'shear'
         
     def _plot_map(self, map_data, wcs, cmap=None, opacity=None, levels=None, show_histogram=True) :
         """
@@ -1208,11 +1371,11 @@ class LensModel :
             raise ValueError("map_data contains no finite values")
         map_wcs = (wcs if isinstance(wcs, WCS) else WCS(wcs)).celestial
 
-        self.image.plot_image()
+        self.Image.plot_image()
         self._clear_map()
-        image_view = self.image.ImageView
+        image_view = self.Image.ImageView
 
-        self.current_map_ImageItem = get_ImageItem_projected_onto_reference(self.image.image_data, self.image.wcs, data, map_wcs)
+        self.current_map_ImageItem = get_ImageItem_projected_onto_reference(self.Image.image_data, self.Image.wcs, data, map_wcs)
         
         self.current_map_ImageItem.setOpacity(opacity)
         image_view.addItem(self.current_map_ImageItem)
@@ -1234,8 +1397,8 @@ class LensModel :
         image_view.ui.gridLayout.addWidget(self.map_histogram, 0, 1, 2, 1)
         self.map_histogram.setVisible(show_histogram)
 
-        self._map_histogram_toggle_btn = self.image._make_floating_toggle_button(
-            self.image.QWidget,
+        self._map_histogram_toggle_btn = self.Image._make_floating_toggle_button(
+            self.Image.QWidget,
             '<',
             'top-right',
             lambda : self.map_histogram.setVisible(not self.map_histogram.isVisible()),
@@ -1273,27 +1436,72 @@ class LensModel :
     def _clear_map(self) :
         """Remove the map plotted with plot_map(), along with its histogram and toggle button."""
         try :
-            if self.current_map_ImageItem is not None and self.image.ImageView is not None :
-                self.image.ImageView.removeItem(self.current_map_ImageItem)
+            if self.current_map_ImageItem is not None and self.Image.ImageView is not None :
+                self.Image.ImageView.removeItem(self.current_map_ImageItem)
             if self.map_histogram is not None :
                 self.map_histogram.setParent(None)
                 self.map_histogram.deleteLater()
-                if self.image.ImageView is not None :
-                    self._set_image_histogram_shift(self.image.ImageView, False)
+                if self.Image.ImageView is not None :
+                    self._set_image_histogram_shift(self.Image.ImageView, False)
             if self._map_histogram_toggle_btn is not None :
-                if self.image.QWidget is not None :
-                    self.image.QWidget.remove_floating_widget(self._map_histogram_toggle_btn)
+                if self.Image.QWidget is not None :
+                    self.Image.QWidget.remove_floating_widget(self._map_histogram_toggle_btn)
                 self._map_histogram_toggle_btn.deleteLater()
         except RuntimeError :
             # The underlying Qt objects were already deleted (e.g. the window was closed)
             pass
         self.current_map_ImageItem = None
+        self._current_map_name = None
         self.map_histogram = None
         self._map_histogram_toggle_btn = None
         
-    def plot_bayes(self) :
-        plot_corner(self.samples_df)
-        corr_matrix = self.samples_df.corr()
+    _NON_PARAMETER_COLUMNS = ('Chi2', 'Nsample', 'ln(Lhood)')
+
+    def bayes_parameter_names(self) :
+        """
+        Names of the model parameters that can be shown in the corner plot: the columns of
+        ``samples_table`` (or of ``samples_df`` when there is no samples table), without the
+        bookkeeping columns (chi2, sample number, likelihood).
+        """
+        samples_table = getattr(self, 'samples_table', None)
+        if samples_table is not None :
+            names = list(samples_table.colnames)
+        elif getattr(self, 'samples_df', None) is not None :
+            names = list(self.samples_df.columns)
+        else :
+            return []
+        return [name for name in names if name not in self._NON_PARAMETER_COLUMNS]
+
+    def _resolve_samples_df_columns(self, parameters) :
+        """
+        Map parameter names to columns of ``samples_df``. Names may differ slightly between
+        ``samples_table`` and ``samples_df`` (slashes removed, spacing...), so when there is
+        no exact match, names are compared ignoring case, spaces and slashes.
+        """
+        def normalize(name) :
+            return ''.join(str(name).replace('/', '').split()).lower()
+        columns = list(self.samples_df.columns)
+        by_normalized_name = {}
+        for col in columns :
+            by_normalized_name.setdefault(normalize(col), col)
+        resolved = []
+        for name in parameters :
+            col = name if name in columns else by_normalized_name.get(normalize(name))
+            if col is not None and col not in resolved :
+                resolved.append(col)
+        return resolved
+
+    def plot_bayes(self, parameters=None) :
+        """Corner plot (and correlation matrix) of ``parameters`` (all of them by default)."""
+        if parameters is None :
+            samples_df = self.samples_df
+        else :
+            columns = self._resolve_samples_df_columns(parameters)
+            if len(columns) == 0 :
+                raise ValueError("None of the selected parameters was found in the bayes samples.")
+            samples_df = self.samples_df[columns]
+        plot_corner(samples_df)
+        corr_matrix = samples_df.corr()
         self.fig_cov, self.ax_cov = plt.subplots()
         cax = self.ax_cov.imshow(corr_matrix, cmap='PuOr')
         cbar = self.fig_cov.colorbar(cax, ax=self.ax_cov)
@@ -1304,7 +1512,7 @@ class LensModel :
     
     def filter_image(self, threshold_arcsec=0.1) :
         if self.mult is not None :
-            threshold_pix = threshold_arcsec / 3600 / self.image.pix_deg_scale
+            threshold_pix = threshold_arcsec / 3600 / self.Image.pix_deg_scale
             to_remove = []
             for i, image in enumerate(self.images_filtered.cat) :
                 ref_mask = self.mult.cat['id']==image['id']
@@ -1319,7 +1527,7 @@ class LensModel :
         
         ### Grouping of images with similar positions, not used anymore ###
         if False :
-            threshold_pix = threshold_arcsec / 3600 / self.image.pix_deg_scale
+            threshold_pix = threshold_arcsec / 3600 / self.Image.pix_deg_scale
             
             N = len(self.images_filtered.cat)
             distance_matrix = np.zeros((N, N))
@@ -1365,8 +1573,8 @@ class LensModel :
     def start_extract_magnification_line(self) :
         self.doubleclick_magnification_marker = pg.ScatterPlotItem(size=12, symbol='x', brush='b', pen='b')
         self.source_magnification_marker = pg.ScatterPlotItem(size=8, symbol='o', brush='y', pen='y')
-        self.image.ImageView.addItem(self.doubleclick_magnification_marker)
-        self.image.ImageView.addItem(self.source_magnification_marker)
+        self.Image.ImageView.addItem(self.doubleclick_magnification_marker)
+        self.Image.ImageView.addItem(self.source_magnification_marker)
         self.magnification_markers_x = []
         self.magnification_markers_y = []
         self.magnification_source_markers_x = []
@@ -1376,7 +1584,7 @@ class LensModel :
         def mouse_clicked(evt):
             if evt.double():
                 pos = evt.scenePos()
-                if self.image.ImageView.getView().sceneBoundingRect().contains(pos):
+                if self.Image.ImageView.getView().sceneBoundingRect().contains(pos):
                     if len(self.magnification_temp_SkyCoords)==2 :
                         self.magnification_markers_x = []
                         self.magnification_markers_y = []
@@ -1386,13 +1594,13 @@ class LensModel :
                         self.doubleclick_magnification_marker.setData([], [])
                         self.source_magnification_marker.setData([], [])
                     
-                    mouse_point = self.image.ImageView.getView().mapSceneToView(pos)
+                    mouse_point = self.Image.ImageView.getView().mapSceneToView(pos)
                     x, y_flipped = mouse_point.x(), mouse_point.y()
-                    x, y = x, self.image.image_data.shape[0] - y_flipped
-                    ra, dec = self.image.image_to_world(x, y)
+                    x, y = x, self.Image.image_data.shape[0] - y_flipped
+                    ra, dec = self.Image.image_to_world(x, y)
                     
                     self.magnification_markers_x.append(x)
-                    self.magnification_markers_y.append(self.image.image_data.shape[0] - y)
+                    self.magnification_markers_y.append(self.Image.image_data.shape[0] - y)
                     self.magnification_temp_SkyCoords.append(SkyCoord(ra, dec, unit='deg'))
                     self.doubleclick_magnification_marker.setData(self.magnification_markers_x, self.magnification_markers_y)
                     
@@ -1423,14 +1631,14 @@ class LensModel :
             elif evt.button()==PyQt5.QtCore.Qt.MiddleButton :
                 pos = evt.scenePos()
                 self._vprint(pos)
-                mouse_point = self.image.ImageView.getView().mapSceneToView(pos)
+                mouse_point = self.Image.ImageView.getView().mapSceneToView(pos)
                 x, y_flipped = mouse_point.x(), mouse_point.y()
-                x, y = x, self.image.image_data.shape[0] - y_flipped
+                x, y = x, self.Image.image_data.shape[0] - y_flipped
                 self.magnification_source_markers_x.append(x)
-                self.magnification_source_markers_y.append(self.image.image_data.shape[0] - y)
+                self.magnification_source_markers_y.append(self.Image.image_data.shape[0] - y)
                 self.source_magnification_marker.setData(self.magnification_source_markers_x, self.magnification_source_markers_y)
                 
-                distance = ( (self.magnification_markers_x[0] - x)**2 + (self.magnification_markers_y[0] - y_flipped)**2 )**0.5 * self.image.pix_deg_scale*3600 #in arcsec
+                distance = ( (self.magnification_markers_x[0] - x)**2 + (self.magnification_markers_y[0] - y_flipped)**2 )**0.5 * self.Image.pix_deg_scale*3600 #in arcsec
                 self.magnification_line_distances.append(distance)
                 
                 if True : # remove this when plot update available
@@ -1450,26 +1658,26 @@ class LensModel :
                 
                 
         
-        self._doubleclick_connection = self.image.ImageView.scene.sigMouseClicked.connect(mouse_clicked)
+        self._doubleclick_connection = self.Image.ImageView.scene.sigMouseClicked.connect(mouse_clicked)
         
         def keyPressEvent(event):
             #print('Hand selection stopped.')
             if event.key() == Qt.Key_Escape :
                 if hasattr(self, 'doubleclick_magnification_marker'):
-                    self.image.ImageView.removeItem(self.doubleclick_magnification_marker)
+                    self.Image.ImageView.removeItem(self.doubleclick_magnification_marker)
                     del self.doubleclick_magnification_marker
                 if hasattr(self, 'source_magnification_marker'):
-                    self.image.ImageView.removeItem(self.source_magnification_marker)
+                    self.Image.ImageView.removeItem(self.source_magnification_marker)
                     del self.source_magnification_marker
                 if hasattr(self, '_doubleclick_connection'):
-                    self.image.ImageView.scene.sigMouseClicked.disconnect(self._doubleclick_connection)
+                    self.Image.ImageView.scene.sigMouseClicked.disconnect(self._doubleclick_connection)
                     del self._doubleclick_connection
                 self.magnification_temp_SkyCoords = []
-                self.image.ImageView.keyPressEvent = self._original_keyPressEvent
+                self.Image.ImageView.keyPressEvent = self._original_keyPressEvent
                 self._vprint('Magnification line extraction stopped.')
         
-        self._original_keyPressEvent = self.image.ImageView.keyPressEvent
-        self.image.ImageView.keyPressEvent = keyPressEvent
+        self._original_keyPressEvent = self.Image.ImageView.keyPressEvent
+        self.Image.ImageView.keyPressEvent = keyPressEvent
     
     
     def send_to_source_plane(self) :
@@ -1477,48 +1685,40 @@ class LensModel :
             return
         for row in self.workspace.catalog.cat :
             row['ra'], row['dec'] = self.transform_coords_radec(row['ra'], row['dec'])
-            row['x'], row['y'] = self.image.world_to_image(row['ra'], row['dec'])
+            row['x'], row['y'] = self.Image.world_to_image(row['ra'], row['dec'])
     
     
-    def start_simulate_image(self, which_filter=None, throttle_mode=0) :
-        self.imsim = image_simulator(self.image, lens_model=self, which_filter=which_filter, throttle_mode=throttle_mode)
+    def start_simulate_image(self, which_filter=None) :
+        self.imsim = image_simulator(self.Image, lens_model=self, which_filter=which_filter, verbose=self.verbose)
         
     
-    ######### DEPRECATED: check what to keep #########
-    def compute_convergence(self, z=None, npix=2000) :
-        z = self.z_source if z is None else z
-        self.convergence_map, self.convergence_map_wcs = self.lt.g_mass(1, npix, self.z_lens, z)
-        fig, ax = plt.subplots()
-        ax.imshow(self.convergence_map, origin='lower')
-        return self.convergence_map, self.convergence_map_wcs
-    
-    def compute_displacement_maps(self, z=None, npix=2000) :
+    def _Lenstool_compute_displacement_maps(self, z=None, npix=2000) :
         z = self.z_source if z is None else z
         self.dx_map, self.dy_map, self.dmap_wcs = self.lt.g_dpl(npix, z)
         return self.dx_map, self.dy_map, self.dmap_wcs
 
-    def compute_mass_map(self, z=None, npix=1000) :
+    def _Lenstool_compute_convergence_map(self, z=None, npix=2000) :
         z = self.z_source if z is None else z
-        self.mass_map, self.mass_map_wcs = self.lt.g_mass(1, npix, self.z_lens, z)
+        self.convergence_map, self.convergence_map_wcs = self.lt.g_mass(1, npix, self.z_lens, z)
         fig, ax = plt.subplots()
-        ax.imshow(np.arctan(self.mass_map), origin='lower')
-        return self.mass_map, self.mass_map_wcs
+        ax.imshow(np.arctan(self.convergence_map), origin='lower')
+        return self.convergence_map, self.convergence_map_wcs
     
-    def compute_magnification_map(self, z=None, npix=1000) :
+    def _Lenstool_compute_magnification_map(self, z=None, npix=1000) :
         z = self.z_source if z is None else z
         self.magnification_map, self.magnification_wcs = self.lt.g_ampli(1, npix, z)
         fig, ax = plt.subplots()
         ax.imshow(np.arctan(np.abs(self.magnification_map)), origin='lower')
         return self.magnification_map, self.magnification_wcs
     
-    def compute_time_map(self, z=None, npix=1000) :
+    def _Lenstool_compute_time_map(self, z=None, npix=1000) :
         z = self.z_source if z is None else z
         self.time_map, self.time_wcs = self.lt.g_time(1, npix, z)
         fig, ax = plt.subplots()
         ax.imshow(self.time_map, origin='lower')
         return self.time_map, self.time_wcs
     
-    def compute_shear_map(self, z=None, npix=1000, which='gamma') :
+    def _Lenstool_compute_shear_map(self, z=None, npix=1000, which='gamma') :
         z = self.z_source if z is None else z
         ishear = 1 if which=='gamma' else 3 if which=='gamma1' else 4 if which=='gamma2' else None
         if ishear is None :
@@ -1528,69 +1728,70 @@ class LensModel :
         ax.imshow(self.shear_map, origin='lower')
         return self.shear_map, self.shear_wcs
 
-    def compute_mass(self, ra, dec, z=None) :
-        initial_field = self.lt.get_field([])
+
+    def compute_convergence(self, ra, dec, z=None) :
         z = self.z_source if z is None else z
-        xr, yr = self.world_to_relative(ra, dec)
-        delta = 0.0001 # 0.1 milli arcsec
-        self.lt.set_field([xr-delta, xr+delta, yr-delta, yr+delta])
-        npix = 2
-        kappa, _ = self.lt.g_mass(1, npix, self.z_lens, z)
-        self.lt.set_field(initial_field)
-        return np.mean(kappa)
+        kappa = self.lt.g_mass_positions(1, [ra], [dec], self.z_lens, z)[0]
+        return kappa
     
     def compute_magnification(self, ra, dec, z=None) :
-        initial_field = self.lt.get_field([])
+        #initial_field = self.lt.get_field([])
         z = self.z_source if z is None else z
-        xr, yr = self.world_to_relative(ra, dec)
-        delta = 0.0001 # 0.1 milli arcsec
-        self.lt.set_field([xr-delta, xr+delta, yr-delta, yr+delta])
-        npix = 2
-        ampli, _ = self.lt.g_ampli(1, npix, z)
-        self.lt.set_field(initial_field)
-        return np.mean(ampli)
+        #xr, yr = self.world_to_relative(ra, dec)
+        #delta = 0.0001 # 0.1 milli arcsec
+        #self.lt.set_field([xr-delta, xr+delta, yr-delta, yr+delta])
+        #npix = 2
+        #ampli, _ = self.lt.g_ampli(1, npix, z)
+        #self.lt.set_field(initial_field)
+        #return np.mean(ampli)
+        ampli = self.lt.g_ampli_positions(1, [ra], [dec], z)[0]
+        return ampli
     
     def compute_time(self, ra, dec, z=None) :
-        initial_field = self.lt.get_field([])
+        #initial_field = self.lt.get_field([])
         z = self.z_source if z is None else z
-        xr, yr = self.world_to_relative(ra, dec)
-        delta = 0.0001 # 0.1 milli arcsec
-        self.lt.set_field([xr-delta, xr+delta, yr-delta, yr+delta])
-        npix = 2
-        time, _ = self.lt.g_time(1, npix, z)
-        self.lt.set_field(initial_field)
-        return np.mean(time)
+        #xr, yr = self.world_to_relative(ra, dec)
+        #delta = 0.0001 # 0.1 milli arcsec
+        #self.lt.set_field([xr-delta, xr+delta, yr-delta, yr+delta])
+        #npix = 2
+        #time, _ = self.lt.g_time(1, npix, z)
+        #self.lt.set_field(initial_field)
+        #return np.mean(time)
+        time = self.lt.g_time_positions(1, [ra], [dec], z)[0]
+        return time
     
     def compute_shear(self, ra, dec, z=None, which='gamma') :
-        initial_field = self.lt.get_field([])
+        #initial_field = self.lt.get_field([])
         z = self.z_source if z is None else z
         ishear = 1 if which=='gamma' else 3 if which=='gamma1' else 4 if which=='gamma2' else None
-        xr, yr = self.world_to_relative(ra, dec)
-        delta = 0.0001 # 0.1 milli arcsec
-        self.lt.set_field([xr-delta, xr+delta, yr-delta, yr+delta])
-        npix = 2
-        shear, _ = self.lt.g_shear(ishear, npix, z)
-        self.lt.set_field(initial_field)
-        return np.mean(shear)
+        #xr, yr = self.world_to_relative(ra, dec)
+        #delta = 0.0001 # 0.1 milli arcsec
+        #self.lt.set_field([xr-delta, xr+delta, yr-delta, yr+delta])
+        #npix = 2
+        #shear, _ = self.lt.g_shear(ishear, npix, z)
+        #self.lt.set_field(initial_field)
+        #return np.mean(shear)
+        shear = self.lt.g_shear_positions(ishear, [ra], [dec], z)[0]
+        return shear
         
     def compute_displacement(self, ra, dec, z=None) :
-        initial_field = self.lt.get_field([])
+        #initial_field = self.lt.get_field([])
         z = self.z_source if z is None else z
-        xr, yr = self.world_to_relative(ra, dec)
-        delta = 0.0001 # 0.1 milli arcsec
-        self.lt.set_field([xr-delta, xr+delta, yr-delta, yr+delta])
-        npix = 2
-        dx, dy, _ = self.lt.g_dpl(npix, z)
-        self.lt.set_field(initial_field)
-        return np.mean(dx), np.mean(dy)
-    
-    ######### END OF DEPRECATED #########
-    
+        #xr, yr = self.world_to_relative(ra, dec)
+        #delta = 0.0001 # 0.1 milli arcsec
+        #self.lt.set_field([xr-delta, xr+delta, yr-delta, yr+delta])
+        #npix = 2
+        #dx, dy, _ = self.lt.g_dpl(npix, z)
+        #self.lt.set_field(initial_field)
+        #return np.mean(dx), np.mean(dy)
+        dx, dy = self.lt.g_dpl_positions([ra], [dec], z)
+        return dx[0], dy[0]
+        
 
-    def set_field(self) :
+    def get_field_from_ROI(self) :
         # Careful, this function only works when the ROI is flat and image in world frame
         
-        self.ROI = self.image.QWidget.current_ROI
+        self.ROI = self.Image.QWidget.current_ROI
         x0 = self.ROI.getState()['pos'][0]
         y0 = self.ROI.getState()['pos'][1]
         a = self.ROI.getState()['size'][0]
@@ -1598,23 +1799,76 @@ class LensModel :
         angle = self.ROI.getState()['angle'] *np.pi/180
         
         x0, y0, a, b, angle = transform_rectangle(x0, y0, a, b, angle) #x0, y0 at the top left
-        size_y = self.image.image_data.shape[0]
+        size_y = self.Image.image_data.shape[0]
         y0 = size_y-y0 #Counting pixels from bottom instead of top
         
-        ra_left, dec_top = self.image.image_to_world(x0, y0)
-        ra_right, dec_bottom = self.image.image_to_world(x0 + a, y0 - b)
+        ra_left, dec_top = self.Image.image_to_world(x0, y0)
+        ra_right, dec_bottom = self.Image.image_to_world(x0 + a, y0 - b)
         
         xr_left, yr_top = self.world_to_relative(ra_left, dec_top)
         xr_right, yr_bottom = self.world_to_relative(ra_right, dec_bottom)
-        
+
+        return [xr_left, xr_right, yr_bottom, yr_top]
+
+    def set_field_from_ROI(self) :
         self._previous_field = self.lt.get_field([])
-        self.lt.set_field([xr_left, xr_right, yr_bottom, yr_top])
-        
+        self.lt.set_field(self.get_field_from_ROI())
     
-    def compute_uncertainties(self, nsamples=None, recompute_samples=False) :
+    def get_ROI_from_field(self, field=None) :
+        if field is None :
+            field = self.lt.get_field([])
+        xr_left, xr_right, yr_bottom, yr_top = field
+        ra_left, dec_top = self.relative_to_world(xr_left, yr_top)
+        ra_right, dec_bottom = self.relative_to_world(xr_right, yr_bottom)
+        x0, y0 = self.Image.world_to_image(ra_left, dec_top)
+        x1, y1 = self.Image.world_to_image(ra_right, dec_bottom)
+        size_y = self.Image.image_data.shape[0]
+        y0 = size_y-y0 #Counting pixels from top instead of bottom
+        y1 = size_y-y1 #Counting pixels from top instead of bottom
+        a = x1 - x0
+        b = y1 - y0
+        angle = 0
+        return {'pos': [x0, y0], 'size': [a, b], 'angle': angle}
+    
+    def set_ROI_from_field(self, field=None) :
+        self.Image.QWidget.current_ROI.setState(self.get_ROI_from_field(field=field))
+    
+    def set_field(self, field) :
+        self.lt.set_field(field)
+        self.set_ROI_from_field(field)
+
+    def get_field(self) :
+        return self.lt.get_field([])
+
+    
+    def compute_uncertainties(self, cat=None, nsamples=None, recompute_samples=False) :
+        cat_is_mult = False
+        if cat is None or cat=='mult' :
+            cat = self.mult.cat
+            cat_is_mult = True
+            samples_dict_filename = 'samples_dict_mult.pkl'
+        elif isinstance(cat, (int, np.integer)) :
+            index = cat
+            cat = self.workspace.catalogs[index]
+            if getattr(cat, 'path', None) is not None :
+                extension = os.path.basename(cat.path).split('.')[-1] if '.' in os.path.basename(cat.path) else None
+                name = os.path.basename(cat.path)[:-len(extension+1)] if extension is not None else os.path.basename(cat.path)
+                samples_dict_filename = 'samples_dict_' + name + '.pkl'
+            else :
+                samples_dict_filename = 'samples_dict_cat' + str(index) + '.pkl'
+        elif not isinstance(cat, Table) :
+            raise ValueError('Invalid cat input: ' + str(cat) + ' (must be a catalog name, an index, or a Table object)')
+        
+        id_colname = 'id' if 'id' in cat.colnames else 'name' if 'name' in cat.colnames else None
+        if id_colname is None :
+            cat['id'] = np.arange(len(cat)) + 1
+            id_colname = 'id'
+
+        nsamples = self.lt._nvals if nsamples is None else nsamples
+
         self.samples_dir = os.path.join(self.model_dir, 'samples')
         if not os.path.exists(self.samples_dir) :
-            self._vprint('Creating samples directory')
+            print('Creating samples directory')
             os.makedirs(self.samples_dir)
         
         lensing_columns = [ 'magnification', 
@@ -1626,95 +1880,109 @@ class LensModel :
                             'tangential_magnification', 
                             'radial_magnification', 
                             'ra_source', 
-                            'dec_source',
-                            'z_opt' ]
+                            'dec_source']
+        if cat_is_mult :
+            lensing_columns.append('z_opt')
         
-        samples_dict_path = os.path.join(self.samples_dir, 'samples_dict.pkl')
-        if os.path.exists(samples_dict_path) and not recompute_samples :
-            self._vprint('Loading samples dictionary from ' + samples_dict_path)
-            with open(samples_dict_path, 'rb') as f :
-                self.samples_dict = pickle.load(f)
+        start_index = 0
 
+        samples_dict_path = os.path.join(self.samples_dir, samples_dict_filename)
+        if os.path.exists(samples_dict_path) and not recompute_samples :
+            with open(samples_dict_path, 'rb') as f :
+                samples_dict_loaded = pickle.load(f)
+                samples_dict_loaded_keys = list(samples_dict_loaded.keys())
+                samples_dict_loaded_nsamples = len(samples_dict_loaded[list(samples_dict_loaded.keys())[0]]['magnification'])
+                if samples_dict_loaded_keys != list(cat[id_colname]) :
+                    print('WARNING: samples dictionary loaded from ' + samples_dict_path + ' has \
+                          different multiple image names than the current mult file. \
+                          Recomputing samples for current mult file.')
+                    compute_samples = True
+                    recompute_samples = True
+                elif samples_dict_loaded_nsamples != nsamples :
+                    print('Samples dictionary loaded from ' + samples_dict_path + ' has ' \
+                            + str(samples_dict_loaded_nsamples) + ' samples. Computing remaining samples.')
+                    start_index = samples_dict_loaded_nsamples
+                    compute_samples = True
+                else :
+                    self.samples_dict = samples_dict_loaded
+                    print('Loading full samples dictionary from ' + samples_dict_path)
+                    compute_samples = False
         else :
+            compute_samples = True
+
+        if compute_samples :
             if os.path.exists(samples_dict_path) :
                 # Computation of lensing properties for all samples takes time so we save previous dictionary just in case
-                self._vprint('Renaming previous samples dictionary to ' + samples_dict_path.replace('.pkl', '_previous.pkl'))
+                print('Renaming previous samples dictionary to ' + samples_dict_path.replace('.pkl', '_previous.pkl'))
                 shutil.move(samples_dict_path, samples_dict_path.replace('.pkl', '_previous.pkl'))
-
-            # if os.path.exists(os.path.join(self.samples_dir, os.path.basename(self.mult_path))) :
-            #     self._vprint('Overwriting mult file in samples directory')
-            # else :
-            #     self._vprint('Copying mult file to samples directory')
-            # shutil.copy2(self.mult_path, self.samples_dir)
             
-            nsamples = self.lt._nvals # len(self.samples_df.index) if nsamples is None else nsamples
-            
-            self.samples_dict = {}
-            for imID in self.mult.cat['id'] :
-                self.samples_dict[imID] = {col: np.full(nsamples, np.nan) for col in lensing_columns}
+            self.samples_dict = {imID: {col: np.full(nsamples, np.nan) for col in lensing_columns} for imID in cat[id_colname]}
+            if start_index > 0 :
+                for imID in cat[id_colname] :
+                    for col in lensing_columns :
+                        self.samples_dict[imID][col][:start_index] = samples_dict_loaded[imID][col]
                 
-            for i in tqdm(range(nsamples)) :
+
+            for i in tqdm(range(start_index, nsamples), initial=start_index, total=nsamples) :
                 self.lt.setBayesModel(i)
 
-
-                # sample_file_path = write_single_sample_best_file(self, i)
-                # sample_lt = import_lenstool(sample_file_path, self.image, compute_predictions=False, verbose=False)
-
-                """ Sample the redshift as well for those that were optimized """
-                for im in self.mult.cat :
-                    #if not np.isnan(im['z_opt']) :
-                    broad_family_members_mask = np.array([ member['broad_family']==im['broad_family'] for member in self.mult.cat ])
-                    for member in self.mult.cat[broad_family_members_mask] :
-                        for col in self.samples_table.colnames :
-                            if member['id'] == col[len('Redshift of '):] :
-                                self._vprint('Sampling redshift of ' + im['id'] + ': ' + str(im['z']) + ' --> ' + str(self.samples_table[col][i]))
-                                im['z'] = self.samples_table[col][i]
-                                self.samples_dict[im['id']]['z_opt'][i] = self.samples_table[col][i]
+                if cat_is_mult :
+                    """ Sample the redshift as well for those that were optimized """
+                    for im in cat :
+                        #if not np.isnan(im['z_opt']) :
+                        broad_family_members_mask = np.array([ member['broad_family']==im['broad_family'] for member in cat ])
+                        for member in cat[broad_family_members_mask] :
+                            for col in self.samples_table.colnames :
+                                if member[id_colname] == col[len('Redshift of '):] :
+                                    self._vprint('Sampling redshift of ' + im[id_colname] + ': ' + str(im['z']) + ' --> ' + str(self.samples_table[col][i]))
+                                    im['z'] = self.samples_table[col][i]
+                                    self.samples_dict[im[id_colname]]['z_opt'][i] = self.samples_table[col][i]
                                 
                 """ Compute magnification etc. for the sample """
-                self.lt.add_lensing_columns(cat=self.mult.cat)
+                self.add_lensing_columns(cat=cat, overwrite=True, disable_tqdm=True)
 
-                for im in self.mult.cat :
+                for im in cat :
                     for col in lensing_columns :
                         if col != 'z_opt' :
-                            self.samples_dict[im['id']][col][i] = im[col]
-                    
-                # del sample_lt
-                # gc.collect()
-                # os.remove(sample_file_path)
-
-                if i % 10 == 0 :
-                    pickle.dump(self.samples_dict, open(samples_dict_path, 'wb'))
+                            self.samples_dict[im[id_colname]][col][i] = im[col]
+                
+                if (i+1)%10 == 0 :
+                    #print(f'\nDumping samples dictionary... ({i+1} samples)\n')
+                    samples_dict_to_save = {imID: {col: None for col in lensing_columns} for imID in cat[id_colname]}
+                    for imID, im_dict in self.samples_dict.items() :
+                        for col, col_values in im_dict.items() :
+                            samples_dict_to_save[imID][col] = col_values[:i+1]
+                    pickle.dump(samples_dict_to_save, open(samples_dict_path, 'wb'))
             
             pickle.dump(self.samples_dict, open(samples_dict_path, 'wb'))
         
         for col in lensing_columns :
-            col_16_percentile = np.full(len(self.mult.cat), np.nan)
-            col_84_percentile = np.full(len(self.mult.cat), np.nan)
-            col_50_percentile = np.full(len(self.mult.cat), np.nan)
+            col_16_percentile = np.full(len(cat), np.nan)
+            col_84_percentile = np.full(len(cat), np.nan)
+            col_50_percentile = np.full(len(cat), np.nan)
 
             name = f'{col}_16_percentile'
-            if name in self.mult.cat.colnames :
-                self.mult.cat.replace_column(name, col_16_percentile)
+            if name in cat.colnames :
+                cat.replace_column(name, col_16_percentile)
             else :
-                self.mult.cat.add_column(col_16_percentile, name=name)
+                cat.add_column(col_16_percentile, name=name)
 
             name = f'{col}_84_percentile'
-            if name in self.mult.cat.colnames :
-                self.mult.cat.replace_column(name, col_84_percentile)
+            if name in cat.colnames :
+                cat.replace_column(name, col_84_percentile)
             else :
-                self.mult.cat.add_column(col_84_percentile, name=name)
+                cat.add_column(col_84_percentile, name=name)
 
             name = f'{col}_50_percentile'
-            if name in self.mult.cat.colnames :
-                self.mult.cat.replace_column(name, col_50_percentile)
+            if name in cat.colnames :
+                cat.replace_column(name, col_50_percentile)
             else :
-                self.mult.cat.add_column(col_50_percentile, name=name)
+                cat.add_column(col_50_percentile, name=name)
 
-            for im in self.mult.cat :
-                im[f'{col}_16_percentile'] = np.percentile(self.samples_dict[im['id']][col], 16)
-                im[f'{col}_84_percentile'] = np.percentile(self.samples_dict[im['id']][col], 84)
-                im[f'{col}_50_percentile'] = np.percentile(self.samples_dict[im['id']][col], 50)
+            for im in cat :
+                im[f'{col}_16_percentile'] = np.percentile(self.samples_dict[im[id_colname]][col], 16)
+                im[f'{col}_84_percentile'] = np.percentile(self.samples_dict[im[id_colname]][col], 84)
+                im[f'{col}_50_percentile'] = np.percentile(self.samples_dict[im[id_colname]][col], 50)
 
         self.lt.setBayesModel(method=-4)
         
@@ -1777,7 +2045,7 @@ class LensModel :
                 elif which_norm == 'shear' :
                     map_data[iy, ix] = self.compute_shear(ra, dec, which='gamma')
                 elif which_norm == 'convergence' :
-                    map_data[iy, ix] = self.compute_mass(ra, dec)
+                    map_data[iy, ix] = self.compute_convergence(ra, dec)
         
         out_header = target_wcs.to_header()
         out_header['BUNIT'] = 'arcsec' if which_norm == 'dpl' else ''
@@ -1825,8 +2093,8 @@ class LensModel :
     def get_DlsDs(self, z=None) :
         if getattr(self, 'cosmo', None) is not None and getattr(self, 'z_lens', None) is not None :
             z = self.z_source if z is None else z
-            Dls = self.cosmo.angular_diameter_distance_z1z2(self.z_lens, z)
-            Ds = self.cosmo.angular_diameter_distance_z1z2(0., z)
+            Dls = self.cosmo.angular_diameter_distance(self.z_lens, z)
+            Ds = self.cosmo.angular_diameter_distance(0., z)
             return Dls, Ds
         else :
             raise ValueError('Cosmology or lens redshift not set')
@@ -1845,7 +2113,44 @@ class LensModel :
             self.tmu = 1 / (1 - self.kappa - self.shear)
             self.rmu = 1 / (1 - self.kappa + self.shear)
             self.mu = 1 / ( (1 - self.kappa)**2 - self.shear**2 )
+        
+        if getattr(self, 'alpha_inf_ROI', None) is not None :
+            self.alpha_ROI = self.alpha_inf_ROI * self.DlsDs
+            self.kappa_ROI = self.kappa_inf_ROI * self.DlsDs
+            self.gamma_ROI = self.gamma_inf_ROI * self.DlsDs
+            self.shear_ROI = self.shear_inf_ROI * self.DlsDs
 
+            self.tmu_ROI = 1 / (1 - self.kappa_ROI - self.shear_ROI)
+            self.rmu_ROI = 1 / (1 - self.kappa_ROI + self.shear_ROI)
+            self.mu_ROI = 1 / ( (1 - self.kappa_ROI)**2 - self.shear_ROI**2 )
+
+    def setBayesModel(self, i=None, update_all=True, skip_images=False, skip_macro_maps=False) :
+        if i is None or i==-4 :
+            self.current_sample_index = getattr(self, 'best_sample_index', None)
+            self.lt.setBayesModel(method=-4)
+        else :
+            self.current_sample_index = i
+            self.lt.setBayesModel(i)
+        if update_all :
+            if getattr(self, 'lt', None) is not None :
+                if not skip_macro_maps :
+                    self._get_maps_zinf()
+                if self._ROI_is_in_field() :
+                    self._get_maps_zinf(use_ROI=True)
+                if skip_images :
+                    self.add_lensing_columns(cat=self.mult.cat, overwrite=True)
+                else :
+                    self.compute_sources_and_images()
+
+                self.set_z_source(self.z_source)
+
+                if getattr(self, 'imsim', None) is not None :
+                    self.imsim._update_macro_lens_model()
+                # Also update the image simulator if it exists:
+                if getattr(self, 'imsim', None) is not None :
+                    self.imsim._update_macro_lens_model()
+            else :
+                raise ValueError('Lenstool instance not initiated.')
 
 
 def import_lenstool(model_dir, image=None, compute_predictions=False, verbose=True) :

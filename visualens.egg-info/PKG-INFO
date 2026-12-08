@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: visualens
-Version: 1.0.4
+Version: 1.0.5
 Summary: A visual interface to explore and manipulate astronomical images, catalogs, and lens models created using Lenstool.
 Author-email: Tom Resseguier <tresseg1@jhu.edu>
 License-Expression: BSD-3-Clause
@@ -11,7 +11,7 @@ Description-Content-Type: text/markdown
 License-File: LICENSE
 Requires-Dist: numpy<3,>=1.21
 Requires-Dist: scipy<2,>=1.7
-Requires-Dist: astropy<9,>=5.0
+Requires-Dist: astropy<9,>=8.0
 Requires-Dist: pandas<4,>=1.4
 Requires-Dist: matplotlib<4,>=3.5
 Requires-Dist: PyQt5<6,>=5.15
@@ -48,6 +48,25 @@ Some IDEs like Spyder may cause conflicts with PyQt. We suggest installing your 
 > conda activate visualens_env
 > pip install visualens
 > ```
+
+---
+
+### Testing:
+
+Automated tests use [pytest](https://docs.pytest.org/) and live in the `tests/` directory. They cover package imports, basic `Image` and `Catalog` behavior, and loading a minimal Lenstool parameter file (`compute_predictions=False`). **Lenstool is not required to run the test suite**; it is still needed for full lens-modeling workflows and manual GUI testing.
+
+From a clone of this repository, install the package in editable mode with test dependencies, then run pytest:
+
+> ```
+> conda activate visualens_env
+> cd visualens
+> pip install -e ".[test]"
+> pytest
+> ```
+
+Tests configure headless Qt (`QT_QPA_PLATFORM=offscreen`) and a local matplotlib config directory in `tests/conftest.py`, so they can run without a display (including in CI).
+
+To exercise the graphical interface manually, use the [starting guide](#starting-guide) below or run `visualens` after installation.
 
 ---
 

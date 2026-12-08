@@ -22,11 +22,13 @@ def _fuse_curve_segments(x_segments, y_segments):
 
 
 def _update_curves(imsim):
+    grid_scale = getattr(imsim, '_curve_grid_scale', imsim._SquareOfInterest_side_arcsec / 100.0)
+    imsim._curve_grid_scale_previous = grid_scale
     lens_model_extensions = LensModelExtensions(imsim.LensModel)
     xr_crit, yr_crit, xr_caustic, yr_caustic = lens_model_extensions.critical_curve_caustics(
         imsim.LensModel_kwargs,
         compute_window=imsim._SquareOfInterest_side_arcsec,
-        grid_scale=getattr(imsim, '_curve_grid_scale', imsim._SquareOfInterest_side_arcsec / 100.0),
+        grid_scale=grid_scale,
         center_x=0.0,
         center_y=0.0,
     )
@@ -84,7 +86,8 @@ def _kwargs_are_same(kwargs1, kwargs2) :
 def simulate(imsim, verbose=True) :
     lm_dict_opt = imsim.lm_dict_opt
 
-    if not _kwargs_are_same(imsim.LensModel_kwargs, imsim._last_curve_lens_kwargs) :
+    _grid_scales_are_same = getattr(imsim, '_curve_grid_scale_previous', imsim._SquareOfInterest_side_arcsec / 100.0) == getattr(imsim, '_curve_grid_scale', imsim._SquareOfInterest_side_arcsec / 100.0)
+    if not _kwargs_are_same(imsim.LensModel_kwargs, imsim._last_curve_lens_kwargs) or not _grid_scales_are_same :
         _update_curves(imsim)
     
     ######### Plot the simulated image #########

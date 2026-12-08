@@ -17,4 +17,4 @@ def test_lens_model_minimal_parameter_file(small_image):
 
     assert model.z_lens == 0.356
     assert model.reference == (47.233278, 26.7604953)
-    assert model.image is small_image
+    assert model.Image is small_image

@@ -221,10 +221,10 @@ class CatalogControlsTab(QWidget) :
     # ------------------------------------------------------------------
     def _export_mult_file(self) :
         cat = self.cat
-        if cat.image is None or cat.image.image_path is None :
+        if cat.Image is None or cat.Image.image_path is None :
             base_dir = os.path.dirname(cat.path) if cat.path else os.getcwd()
         else :
-            base_dir = os.path.dirname(cat.image.image_path)
+            base_dir = os.path.dirname(cat.Image.image_path)
         path_str, _ = QFileDialog.getSaveFileName(
             self.workspace._dialog_parent(),
             'Export to multiple image file',

@@ -219,63 +219,6 @@ class DragPlotWidget(pg.PlotWidget):
 
 
 
-class ThrottledPlotWidget(pg.PlotWidget) :
-    """
-    Touchpad scrolls to zoom in/out trigger too many heavy repaints and can overload pyQt and crash the pyQt app (not an issue when using discrete mouse scrolls).
-    This class fixes the issue by overwritting the native scroll behaviour.
-    """
-    def __init__(self, throttle_mode=0, min_scroll_increment=0.) :
-        super().__init__()
-        self._throttle_mode = throttle_mode
-        if throttle_mode==1 :
-            self._update_rate = 20 # ms (~50 Hz)
-            self._min_scroll_increment = min_scroll_increment if min_scroll_increment!=0. else 0.
-        if throttle_mode==2 :
-            self._update_rate = 20 # ms (~25 Hz)
-            self._min_scroll_increment = min_scroll_increment if min_scroll_increment!=0. else 0.5
-        if throttle_mode==3 :
-            self._update_rate = 40 # ms (~25 Hz)
-            self._min_scroll_increment = min_scroll_increment if min_scroll_increment!=0. else 1.
-        if throttle_mode!=0 :
-            self._wheel_delta = 0
-            self._wheel_timer = QtCore.QTimer(self)
-            self._wheel_timer.setInterval(self._update_rate)
-            self._wheel_timer.timeout.connect(self._applyWheelZoom)
-
-    def wheelEvent(self, ev) :
-        if not self._throttle_mode :
-            super().wheelEvent(ev)
-        else :
-            delta = ev.angleDelta().y() or ev.pixelDelta().y()
-            self._wheel_delta += delta
-            self._mouse_pos = ev.position()
-            if not self._wheel_timer.isActive() :
-                self._wheel_timer.start()
-                self._stop_timer = False
-            ev.accept()
-
-    def _applyWheelZoom(self) :
-        if self._throttle_mode :
-            if self._stop_timer:
-                self._wheel_timer.stop()
-                return
-            
-            # Convert accumulated delta to a zoom factor
-            steps = self._wheel_delta / 60.0 #120.0
-            if abs(steps)>self._min_scroll_increment : # _min_scroll_increment = 0.5 to 1. reduces number of repaints while conserving a decent zooming experience
-                scale = 1.15**steps
-                
-                # to zoom in around where the mouse is pointing
-                vb = self.getViewBox()
-                mouse_point = vb.mapSceneToView(self._mouse_pos)
-                vb.scaleBy((1 / scale, 1 / scale), center=mouse_point)
-                #self.getViewBox().scaleBy((1 / scale, 1 / scale))
-                
-                self._wheel_delta = 0
-                
-            self._stop_timer = True
-
-
 class PlotWidget_xyZooming(pg.PlotWidget) :
     """
     PlotWidget where the mouse wheel zooms only the y-axis, and Shift + mouse wheel zooms only the x-axis.
@@ -341,12 +284,12 @@ class PlotWidget_xyZooming(pg.PlotWidget) :
         ev.accept()
 
 
-class DragPlotWidget_special(ThrottledPlotWidget):
+class DragPlotWidget_special(pg.PlotWidget):
     """
     Same as DragPlotWidget but with selecatble elliptical and two different types of circular ROI.
     """
-    def __init__(self, ROI_param_dict=None, slider_init_dict=None, size_sliders_scaling=1., throttle_mode=0) :
-        super().__init__(throttle_mode=throttle_mode)
+    def __init__(self, ROI_param_dict=None, slider_init_dict=None, size_sliders_scaling=1.) :
+        super().__init__()
         self.scene().sigMouseMoved.connect(self.mouse_moved)
         self.view = self.getViewBox()
         self.view.setAspectLocked(True)
@@ -373,6 +316,31 @@ class DragPlotWidget_special(ThrottledPlotWidget):
         self.timer.setInterval(16) #Check every 16 ms
         self.timer.timeout.connect(self.checkLongPress)
 
+    def add_ROI(self, roi_type, pos) :
+        if roi_type == 'CIRCLE2' :
+            self.last_roi = SelectableCircleROI(pos, radius=1e-9, pen='purple', invertible=True)
+        elif roi_type == 'POINT' :
+            radius = 1e-3
+            pos = pos[0] - radius, pos[1] - radius
+            self.last_roi = SelectableCircleROI(pos, radius=radius, pen='cyan', invertible=True)
+        elif roi_type == 'ELLIPSE' :
+            self.last_roi = SelectableEllipseROI(pos, size=[1e-9, 1e-9], pen='orange', invertible=True)
+        elif roi_type == 'CIRCLE1' :
+            self.last_roi = SelectableCircleROI(pos, radius=1e-9, pen='red', invertible=True)
+        else :
+            raise ValueError(f"Invalid ROI type: {roi_type}")
+
+        self.last_roi.type_general = roi_type
+        self.last_roi.type = self.ROI_param_dict[roi_type][0]
+        self.roi_list.append(self.last_roi)
+        for handle in self.last_roi.handles:
+            self.last_roi.removeHandle(handle['item'])
+        self.addItem(self.last_roi)
+
+        # Add sliders to control light source parameters
+        params = self.ROI_param_dict[roi_type][1]
+        attach_sliders(self, params, size_sliders_scaling=self.size_sliders_scaling)
+    
     def mousePressEvent(self, event):
         # CIRCLE2
         if event.button() == Qt.LeftButton and (event.modifiers() & Qt.AltModifier) and (event.modifiers() & Qt.ControlModifier or event.modifiers() & Qt.MetaModifier) :
@@ -380,75 +348,39 @@ class DragPlotWidget_special(ThrottledPlotWidget):
             self.timer.start()
             mouse_point = self.view.mapSceneToView(event.pos()) # Convert click position to data coordinates
             self.start_pos = QPointF(mouse_point.x(), mouse_point.y())
-            self.last_roi = SelectableCircleROI([self.start_pos.x(), self.start_pos.y()], radius=1e-9, pen='purple', invertible=True)
-            self.last_roi.type_general = 'CIRCLE2'
-            self.last_roi.type = self.ROI_param_dict['CIRCLE2'][0]
-            self.roi_list.append(self.last_roi)
-            for handle in self.last_roi.handles:
-                self.last_roi.removeHandle(handle['item'])
-            self.addItem(self.last_roi)
+            self.add_ROI('CIRCLE2', [self.start_pos.x(), self.start_pos.y()])
             self.drawing3 = True
-            
-            # Add sliders to control light source parameters
-            params = self.ROI_param_dict['CIRCLE2'][1]
-            attach_sliders(self, params, size_sliders_scaling=self.size_sliders_scaling)
+
         # POINT
         elif event.button() == Qt.LeftButton and (event.modifiers() & Qt.ShiftModifier) and (event.modifiers() & Qt.ControlModifier or event.modifiers() & Qt.MetaModifier) :
             self.view.setMouseEnabled(x=False, y=False)
             self.timer.start()
             mouse_point = self.view.mapSceneToView(event.pos()) # Convert click position to data coordinates
             self.start_pos = QPointF(mouse_point.x(), mouse_point.y())
-            self.last_roi = SelectableCircleROI([self.start_pos.x(), self.start_pos.y()], radius=1e-3, pen='cyan', invertible=True)
-            self.last_roi.type_general = 'POINT'
-            self.last_roi.type = self.ROI_param_dict['POINT'][0]
-            self.roi_list.append(self.last_roi)
-            for handle in self.last_roi.handles:
-                self.last_roi.removeHandle(handle['item'])
-            self.addItem(self.last_roi)
+            self.add_ROI('POINT', [self.start_pos.x(), self.start_pos.y()])
             #self.drawing4 = True
-            
-            # Add sliders to control light source parameters
-            params = self.ROI_param_dict['POINT'][1]
-            attach_sliders(self, params, size_sliders_scaling=self.size_sliders_scaling)        
         #
         elif event.button() == Qt.LeftButton and event.modifiers() == Qt.ShiftModifier :
             print('Shift modifier function not yet implemented')
+            
         # ELLIPSE
         elif event.button() == Qt.LeftButton and event.modifiers() == Qt.AltModifier :
             self.view.setMouseEnabled(x=False, y=False)
             self.timer.start()
             mouse_point = self.view.mapSceneToView(event.pos()) # Convert click position to data coordinates
             self.start_pos = QPointF(mouse_point.x(), mouse_point.y())
-            self.last_roi = SelectableEllipseROI([self.start_pos.x(), self.start_pos.y()], [1e-9, 1e-9], pen='orange', invertible=True)
-            self.last_roi.type_general = 'ELLIPSE'
-            self.last_roi.type = self.ROI_param_dict['ELLIPSE'][0]
-            self.roi_list.append(self.last_roi)
-            for handle in self.last_roi.handles:
-                self.last_roi.removeHandle(handle['item'])
-            self.addItem(self.last_roi)
+            self.add_ROI('ELLIPSE', [self.start_pos.x(), self.start_pos.y()])
             self.drawing1 = True
-            
-            # Add sliders to control light source parameters
-            params = self.ROI_param_dict['ELLIPSE'][1]
-            attach_sliders(self, params, size_sliders_scaling=self.size_sliders_scaling)
+
         # CIRCLE1
         elif event.button() == Qt.LeftButton and event.modifiers() in (Qt.ControlModifier, QtCore.Qt.MetaModifier) :
             self.view.setMouseEnabled(x=False, y=False)
             self.timer.start()
             mouse_point = self.view.mapSceneToView(event.pos()) # Convert click position to data coordinates
             self.start_pos = QPointF(mouse_point.x(), mouse_point.y())
-            self.last_roi = SelectableCircleROI([self.start_pos.x(), self.start_pos.y()], radius=1e-9, pen='red', invertible=True)
-            self.last_roi.type_general = 'CIRCLE1'
-            self.last_roi.type = self.ROI_param_dict['CIRCLE1'][0]
-            self.roi_list.append(self.last_roi)
-            for handle in self.last_roi.handles:
-                self.last_roi.removeHandle(handle['item'])
-            self.addItem(self.last_roi)
+            self.add_ROI('CIRCLE1', [self.start_pos.x(), self.start_pos.y()])
             self.drawing2 = True
-            
-            # Add sliders to control light source parameters
-            params = self.ROI_param_dict['CIRCLE1'][1]
-            attach_sliders(self, params, size_sliders_scaling=self.size_sliders_scaling)
+
         else:
             super().mousePressEvent(event) #Default PlotWidget behavior, so that the user is still able to move around by click & drag
 
@@ -591,8 +523,8 @@ class DragImagePlotWidget_special(DragPlotWidget_special):
     This mirrors the API needed from pg.ImageView (`setImage`, `addItem`,
     `getView`) while preserving ROI interactions from DragPlotWidget_special.
     """
-    def __init__(self, ROI_param_dict=None, slider_init_dict=None, size_sliders_scaling=1., throttle_mode=0):
-        super().__init__(ROI_param_dict=ROI_param_dict, slider_init_dict=slider_init_dict, size_sliders_scaling=size_sliders_scaling, throttle_mode=throttle_mode)
+    def __init__(self, ROI_param_dict=None, slider_init_dict=None, size_sliders_scaling=1.):
+        super().__init__(ROI_param_dict=ROI_param_dict, slider_init_dict=slider_init_dict, size_sliders_scaling=size_sliders_scaling)
         self._image_item = pg.ImageItem()
         self.addItem(self._image_item)
 
@@ -603,7 +535,76 @@ class DragImagePlotWidget_special(DragPlotWidget_special):
         self._image_item.clear()
 
 
-class SelectableRectangleROI(pg.ROI):
+class _GroupDragMixin:
+    """
+    When a selected ROI is dragged (translated), every other selected ROI of the same
+    plot widget is translated by the same displacement, so selected ROIs move as a group.
+
+    Only body drags are affected: handle drags (resize/rotate) are processed by the
+    handle items and never reach ``mouseDragEvent`` of the ROI.
+    """
+    _group_drag_start = None  # {roi: (x, y)} positions of the ROIs at the start of the drag
+
+    def _group_drag_followers(self):
+        widget = self.getViewWidget()
+        roi_list = getattr(widget, "roi_list", None)
+        if not roi_list:
+            return []
+        return [roi for roi in roi_list if roi is not self and getattr(roi, "selected", False)]
+
+    def mouseDragEvent(self, ev):
+        super().mouseDragEvent(ev)
+
+        if ev.button() != Qt.LeftButton:
+            return
+
+        if ev.isStart():
+            self._group_drag_start = None
+            # pyqtgraph >= 0.12 also uses body drags (Alt / Shift) for rotating / scaling: only group-move translations.
+            drag_mode = getattr(getattr(self, "mouseDragHandler", None), "dragMode", "translate")
+            if self.selected and self.isMoving and drag_mode == 'translate':
+                followers = self._group_drag_followers()
+                if followers:
+                    own = self.pos()
+                    self._group_drag_start = {self: (own.x(), own.y())}
+                    for roi in followers:
+                        p = roi.pos()
+                        self._group_drag_start[roi] = (p.x(), p.y())
+            return
+
+        start = self._group_drag_start
+        if start is None:
+            return
+
+        own_start = start[self]
+        own_now = self.pos()
+        dx = own_now.x() - own_start[0]
+        dy = own_now.y() - own_start[1]
+        cancelled = not self.isMoving and not ev.isFinish()  # pyqtgraph's cancelMove() restores the ROI
+
+        for roi, (x0, y0) in start.items():
+            if roi is self:
+                continue
+            try:
+                if cancelled:
+                    roi.setPos([x0, y0], finish=False)
+                else:
+                    roi.setPos([x0 + dx, y0 + dy], finish=False)
+            except RuntimeError:
+                continue  # underlying C++ item already deleted
+
+        if ev.isFinish() or cancelled:
+            for roi in start:
+                if roi is self:
+                    continue
+                try:
+                    roi.stateChanged(finish=True)
+                except RuntimeError:
+                    pass
+            self._group_drag_start = None
+
+
+class SelectableRectangleROI(_GroupDragMixin, pg.ROI):
     def __init__(self, pos, size, **kwargs):
         super().__init__(pos, size, **kwargs)
         self.selected = False
@@ -621,7 +622,7 @@ class SelectableRectangleROI(pg.ROI):
     def show_roi(self) :
         show_roi(self)
 
-class SelectableEllipseROI(pg.EllipseROI):
+class SelectableEllipseROI(_GroupDragMixin, pg.EllipseROI):
     def __init__(self, pos, size, **kwargs):
         super().__init__(pos, size, **kwargs)
         self.selected = False
@@ -639,7 +640,7 @@ class SelectableEllipseROI(pg.EllipseROI):
     def show_roi(self) :
         show_roi(self)
 
-class SelectableCircleROI(pg.CircleROI):
+class SelectableCircleROI(_GroupDragMixin, pg.CircleROI):
     def __init__(self, pos, **kwargs):
         super().__init__(pos, **kwargs)
         self.selected = False

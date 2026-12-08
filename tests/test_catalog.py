@@ -18,4 +18,4 @@ def test_catalog_from_table(small_image):
     assert len(catalog.cat) == 2
     assert "x" in catalog.cat.colnames
     assert "y" in catalog.cat.colnames
-    assert catalog.image is small_image
+    assert catalog.Image is small_image

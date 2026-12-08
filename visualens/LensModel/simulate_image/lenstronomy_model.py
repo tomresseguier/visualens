@@ -92,6 +92,7 @@ class lenstronomy_model :
     def __init__(self, lm_dict_or_str, imsim, chain_list=None) :
         # lm is a dictionary containing the parameters of a source model, either in local or world coordinates.
         self.imsim = imsim
+        self._verbose = imsim.verbose
         self.chain_list = chain_list
         if type(lm_dict_or_str)==str :
             lm_dict_or_str = self.load_lm(path=lm_dict_or_str)
@@ -458,7 +459,7 @@ class lenstronomy_model :
     def load_lm(self, path='lenstronomy_model.pkl') :
         path = make_model_path(path)
         if os.path.exists(path) :
-            print('Source model found at: ' + path)
+            self._vprint('Source model found at: ' + path)
         
         with open(path, 'rb') as file :
             imported_model_world = pickle.load(file)
@@ -473,7 +474,7 @@ class lenstronomy_model :
         return imported_model_world
     
     
-    def plot_mcmc(self, figsize=None, **corner_kwargs):
+    def plot_mcmc(self, figsize=None, fraction_to_include=1.0, **corner_kwargs):
         """Corner plot of the MCMC parameter samples stored in ``kwargs_MCMC``."""
 
         if 'kwargs_MCMC' not in self.local:
@@ -500,14 +501,16 @@ class lenstronomy_model :
             for i in range(len(columns)) :
                 columns[i] = columns[i][:length_min]
         
-        data = np.column_stack(columns)
+        self.mcmc_data = np.column_stack(columns)
 
         kw = dict(labels=labels, show_titles=True, title_fmt=".3f")
+        if fraction_to_include < 1.0 :
+            kw['range'] = [fraction_to_include] * self.mcmc_data.shape[1]
         if figsize is not None:
             kw['fig'] = plt.figure(figsize=figsize)
         kw.update(corner_kwargs)
 
-        fig = corner.corner(data, **kw)
+        fig = corner.corner(self.mcmc_data, **kw)
         plt.show()
         #return fig
     
@@ -932,6 +935,10 @@ class lenstronomy_model :
             return make_lm_LaTeX(self, kwargs_name_list=kwargs_name_list, columns=columns, uncertainty=uncertainty, deluxetable=deluxetable)
         else :
             return table_to_LaTeX_str(self.table, columns=self.columns, uncertainty=uncertainty, deluxetable=deluxetable)
+
+    def _vprint(self, *args, **kwargs) :
+        if self._verbose :
+            print(*args, **kwargs)
 
 
 def make_model_path(path) :

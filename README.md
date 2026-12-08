@@ -25,6 +25,25 @@ Some IDEs like Spyder may cause conflicts with PyQt. We suggest installing your 
 
 ---
 
+### Testing:
+
+Automated tests use [pytest](https://docs.pytest.org/) and live in the `tests/` directory. They cover package imports, basic `Image` and `Catalog` behavior, and loading a minimal Lenstool parameter file (`compute_predictions=False`). **Lenstool is not required to run the test suite**; it is still needed for full lens-modeling workflows and manual GUI testing.
+
+From a clone of this repository, install the package in editable mode with test dependencies, then run pytest:
+
+> ```
+> conda activate visualens_env
+> cd visualens
+> pip install -e ".[test]"
+> pytest
+> ```
+
+Tests configure headless Qt (`QT_QPA_PLATFORM=offscreen`) and a local matplotlib config directory in `tests/conftest.py`, so they can run without a display (including in CI).
+
+To exercise the graphical interface manually, use the [starting guide](#starting-guide) below or run `visualens` after installation.
+
+---
+
 ### Starting guide:
 
 If using Jupyter notebooks, run these lines in your first cell:
